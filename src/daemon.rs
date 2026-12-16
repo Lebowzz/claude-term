@@ -365,7 +365,7 @@ fn serve(shared: Arc<Shared>, stream: TcpStream) {
     }
 }
 
-/// Entry point for `claude-term --daemon [--dev]`.
+/// Entry point for `scuttle --daemon [--dev]`.
 pub fn run(bin_dir: PathBuf) {
     let _ = std::fs::create_dir_all(proto::base_dir());
     std::panic::set_hook(Box::new(|info| log(&format!("PANIC: {info}"))));

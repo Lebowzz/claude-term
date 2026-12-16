@@ -1,5 +1,5 @@
 # Dev tool: stop any running test instance, then build. Prints only errors + final status.
-Get-Process claude-term -EA SilentlyContinue | Stop-Process -Force
+Get-Process scuttle -EA SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:USERPROFILE\toolchains\winlibs\mingw64\bin;$env:PATH"
 Set-Location "$PSScriptRoot\.."

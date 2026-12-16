@@ -1,10 +1,10 @@
-//! Glue that makes Claude Code aware of claude-term and feeds its hook events back to us.
+//! Glue that makes Claude Code aware of scuttle and feeds its hook events back to us.
 //!
-//! The daemon creates a per-run directory (under the claude-term home) containing:
-//!   settings.json  – hooks (passed to `claude --settings`), each forwards its payload to `ct hook`
+//! The daemon creates a per-run directory (under the scuttle home) containing:
+//!   settings.json  – hooks (passed to `claude --settings`), each forwards its payload to `scut hook`
 //!   prompt.md      – appended system prompt telling Claude how it can use the terminal
 //!   init.ps1       – defines a `claude` function in our PowerShell panes that adds the flags above
-//!   events/<pane>.jsonl, ctl.jsonl – written by `ct`; the window tails them (and replays events on attach)
+//!   events/<pane>.jsonl, ctl.jsonl – written by `scut`; the window tails them (and replays events on attach)
 
 use std::collections::HashMap;
 use std::fs;
@@ -36,26 +36,26 @@ const HOOK_EVENTS: [&str; 12] = [
     "PermissionDenied",
 ];
 
-const PROMPT: &str = r#"# You are running inside claude-term
+const PROMPT: &str = r#"# You are running inside scuttle
 
-You are in a terminal ("claude-term") built for Claude Code. The user sees a live overview of you and every
+You are in a terminal ("scuttle") built for Claude Code. The user sees a live overview of you and every
 subagent you spawn: an animated card per agent with a one-line brief, current tool and status.
 
 How to work well here:
 - When you call the Agent (Task) tool, always give a short, specific `description` (under ~8 words). It is shown
   verbatim as that subagent's brief on its card, and each subagent also gets its own live feed window beside this pane.
 - Prefer launching independent subagents in parallel for independent work; the user can watch them all at once.
-- The `ct` command is on your PATH inside this terminal. Via Bash you can:
-    ct ctl run --name <label> <command...>   open a side pane running a long-lived command (dev server, tests --watch, log tail)
-    ct ctl split [h|v] [command...]          open another pane next to this one
-    ct ctl notify "<message>"                raise a notification in the user's overview (use when you finish long work or need a decision)
-    ct ctl title "<text>"                    rename this pane
-  Prefer `ct ctl run` over backgrounding processes inside Bash when the user would want to watch the output.
+- The `scut` command is on your PATH inside this terminal. Via Bash you can:
+    scut ctl run --name <label> <command...>   open a side pane running a long-lived command (dev server, tests --watch, log tail)
+    scut ctl split [h|v] [command...]          open another pane next to this one
+    scut ctl notify "<message>"                raise a notification in the user's overview (use when you finish long work or need a decision)
+    scut ctl title "<text>"                    rename this pane
+  Prefer `scut ctl run` over backgrounding processes inside Bash when the user would want to watch the output.
 - Keep the chat output concise; the overview already shows what each agent is doing.
 "#;
 
 impl Integration {
-    /// `bin_dir` holds `ct.exe`.
+    /// `bin_dir` holds `scut.exe`.
     pub fn setup(bin_dir: PathBuf) -> Self {
         let root = crate::proto::base_dir().join("run");
         // Sweep run directories left behind by crashed or killed instances (older than a day).
@@ -72,7 +72,7 @@ impl Integration {
         let _ = fs::create_dir_all(dir.join("events"));
         let _ = fs::create_dir_all(dir.join("cwd"));
 
-        let ct = bin_dir.join("ct.exe");
+        let ct = bin_dir.join("scut.exe");
         let ct_available = ct.is_file();
         let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
 
@@ -102,7 +102,7 @@ function claude {{
 if (-not $global:__ct_prompt) {{
   $global:__ct_prompt = $function:prompt
   function global:prompt {{
-    try {{ if ((Get-Location).Provider.Name -eq 'FileSystem') {{ [IO.File]::WriteAllText('{cwd}\' + $env:CLAUDE_TERM_PANE + '.txt', (Get-Location).ProviderPath) }} }} catch {{}}
+    try {{ if ((Get-Location).Provider.Name -eq 'FileSystem') {{ [IO.File]::WriteAllText('{cwd}\' + $env:SCUTTLE_PANE + '.txt', (Get-Location).ProviderPath) }} }} catch {{}}
     if ($global:__ct_prompt) {{ & $global:__ct_prompt }} else {{ 'PS ' + (Get-Location) + '> ' }}
   }}
 }}
@@ -117,7 +117,7 @@ if (-not $global:__ct_prompt) {{
     }
 
     /// Attach to a daemon-owned directory. Hook events are replayed from the start (to rebuild agent state);
-    /// old `ct ctl` commands are skipped so that past splits are not re-executed.
+    /// old `scut ctl` commands are skipped so that past splits are not re-executed.
     pub fn attach(dir: PathBuf) -> Self {
         let mut offsets = HashMap::new();
         let ctl = dir.join("ctl.jsonl");
@@ -129,9 +129,9 @@ if (-not $global:__ct_prompt) {{
 
     pub fn env_for(&self, pane: u64) -> Vec<(String, String)> {
         vec![
-            ("CLAUDE_TERM".into(), "1".into()),
-            ("CLAUDE_TERM_PANE".into(), pane.to_string()),
-            ("CLAUDE_TERM_DIR".into(), self.dir.to_string_lossy().to_string()),
+            ("SCUTTLE".into(), "1".into()),
+            ("SCUTTLE_PANE".into(), pane.to_string()),
+            ("SCUTTLE_DIR".into(), self.dir.to_string_lossy().to_string()),
         ]
     }
 

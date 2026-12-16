@@ -1,7 +1,9 @@
 [package]
-name = "claude-term"
+name = "scuttle"
 version = "0.1.0"
 edition = "2024"
+description = "A fast, tiny Windows terminal for Claude Code: tabs, splits, persistent sessions and a live agents overview"
+repository = "https://github.com/Lebowzz/scuttle"
 
 [dependencies]
 alacritty_terminal = "0.26.0"

@@ -1,8 +1,8 @@
-//! Wire protocol between the claude-term window (client) and the background daemon.
+//! Wire protocol between the scuttle window (client) and the background daemon.
 //!
 //! Frame: `[u32 LE length][u8 kind][payload]` where length = 1 + payload.len().
 //! Control payloads are JSON; pane byte streams are `[u64 LE pane id][raw bytes]`.
-//! Shared by the GUI, the daemon and the `ct` helper (via `#[path]`).
+//! Shared by the GUI, the daemon and the `scut` helper (via `#[path]`).
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -74,15 +74,15 @@ pub fn write_all(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
-/// Base directory for daemon state. `CLAUDE_TERM_HOME` overrides it (used by tests so they never touch
+/// Base directory for daemon state. `SCUTTLE_HOME` overrides it (used by tests so they never touch
 /// the real daemon).
 pub fn base_dir() -> PathBuf {
-    if let Some(h) = std::env::var_os("CLAUDE_TERM_HOME") {
+    if let Some(h) = std::env::var_os("SCUTTLE_HOME") {
         return PathBuf::from(h);
     }
     std::env::var_os("LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join("claude-term"))
-        .unwrap_or_else(|| std::env::temp_dir().join("claude-term"))
+        .map(|d| PathBuf::from(d).join("scuttle"))
+        .unwrap_or_else(|| std::env::temp_dir().join("scuttle"))
 }
 
 pub fn daemon_json() -> PathBuf {

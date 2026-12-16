@@ -50,7 +50,7 @@ pub struct App {
     details: HashMap<PaneId, Detected>,
     sessions: HashMap<PaneId, Session>,
     feeds: HashMap<PaneId, Feed>,
-    /// Last side pane (feed or `ct ctl run`) opened next to a given pane, so new ones stack.
+    /// Last side pane (feed or `scut ctl run`) opened next to a given pane, so new ones stack.
     side_anchor: HashMap<PaneId, PaneId>,
     notices: VecDeque<Notice>,
     integ: Integration,
@@ -69,7 +69,7 @@ pub struct App {
     last_title: String,
     last_waiting: usize,
     pending_close: Vec<PaneId>,
-    /// Test automation (CLAUDE_TERM_DEV=1): lets `ct ctl send|key|dump|tab|claude_tab|close` drive the UI.
+    /// Test automation (SCUTTLE_DEV=1): lets `scut ctl send|key|dump|tab|claude_tab|close` drive the UI.
     dev: bool,
     last_detect: Instant,
     last_poll: Instant,
@@ -95,7 +95,7 @@ fn fmt_dur(d: Duration) -> String {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
-        if std::env::var_os("CLAUDE_TERM_DEV").is_some() {
+        if std::env::var_os("SCUTTLE_DEV").is_some() {
             if let Some(gl) = &cc.gl {
                 use eframe::glow::HasContext;
                 // SAFETY: querying strings from the current GL context.
@@ -135,7 +135,7 @@ impl App {
             last_title: String::new(),
             last_waiting: 0,
             pending_close: Vec::new(),
-            dev: std::env::var_os("CLAUDE_TERM_DEV").is_some(),
+            dev: std::env::var_os("SCUTTLE_DEV").is_some(),
             last_detect: Instant::now(),
             last_poll: Instant::now(),
             error: None,
@@ -792,7 +792,7 @@ impl App {
             });
             ui.separator();
             ui.label(RichText::new(format!("Auto-feeds are {}.", if self.auto_feed { "on" } else { "off" })).weak());
-            ui.label(RichText::new("Closing this window keeps your sessions running; open claude-term again to reattach.").weak());
+            ui.label(RichText::new("Closing this window keeps your sessions running; open scuttle again to reattach.").weak());
         });
         self.show_help = open;
     }
@@ -911,7 +911,7 @@ impl App {
             }
             ui.add_space(4.0);
         }
-        // Plain notifications (e.g. `ct ctl notify`) that aren't already shown as a needs-you banner.
+        // Plain notifications (e.g. `scut ctl notify`) that aren't already shown as a needs-you banner.
         let mut dismiss = None;
         for (i, n) in self.notices.iter().enumerate().rev() {
             if n.at.elapsed() > Duration::from_secs(120) || attention.contains(&n.pane) {
@@ -1101,7 +1101,7 @@ impl App {
                     ui.separator();
                     // our own footprint
                     let r = ui.label(RichText::new(format!("app {:.0} MB", mb(s.window_bytes + s.daemon_bytes))).size(12.0).color(Color32::from_gray(190)));
-                    r.on_hover_text(format!("claude-term memory: window {:.0} MB + session daemon {:.0} MB (private bytes)", mb(s.window_bytes), mb(s.daemon_bytes)));
+                    r.on_hover_text(format!("scuttle memory: window {:.0} MB + session daemon {:.0} MB (private bytes)", mb(s.window_bytes), mb(s.daemon_bytes)));
                     if s.disk_total > 0 {
                         ui.separator();
                         let free_pct = s.disk_free as f32 / s.disk_total as f32 * 100.0;
@@ -1335,7 +1335,7 @@ impl eframe::App for App {
         }
         let lost = self.client.as_ref().map_or(false, |c| c.is_lost());
         if lost && self.error.is_none() {
-            self.error = Some("Lost the connection to the session daemon: panes are frozen. Close this window and start claude-term again.".into());
+            self.error = Some("Lost the connection to the session daemon: panes are frozen. Close this window and start scuttle again.".into());
         }
         // Reap panes whose process exited.
         let dead: Vec<PaneId> = if lost { Vec::new() } else { self.panes.iter().filter(|(_, p)| p.has_exited()).map(|(id, _)| *id).collect() };
@@ -1398,7 +1398,7 @@ impl eframe::App for App {
         }
         // Window title mirrors agent state, so the taskbar tells you what is going on.
         let (w, n, _, _) = self.counts();
-        let title = if n > 0 { format!("⚠ {n} need you · claude-term") } else if w > 0 { format!("● {w} working · claude-term") } else { "claude-term".to_string() };
+        let title = if n > 0 { format!("⚠ {n} need you · scuttle") } else if w > 0 { format!("● {w} working · scuttle") } else { "scuttle".to_string() };
         if title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;

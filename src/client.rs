@@ -77,13 +77,13 @@ fn copy_if_changed(src: &std::path::Path, dst: &std::path::Path) -> std::io::Res
     std::fs::copy(src, dst).map(|_| ())
 }
 
-/// Start the daemon from a private copy of our executables, so rebuilding or updating claude-term never fails
+/// Start the daemon from a private copy of our executables, so rebuilding or updating scuttle never fails
 /// because the (long-lived) daemon has the .exe locked.
 fn spawn_daemon() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let src_dir = exe.parent().ok_or("no exe dir")?.to_path_buf();
-    let dev = std::env::var_os("CLAUDE_TERM_DEV").is_some();
+    let dev = std::env::var_os("SCUTTLE_DEV").is_some();
     // Test runs use the binary in place (a debug build is hundreds of MB; the test harness stops the daemon
     // before rebuilding). Normal runs stage a copy so rebuilds never hit a locked file.
     let dst = if dev {
@@ -91,18 +91,18 @@ fn spawn_daemon() -> Result<(), String> {
     } else {
         let bin = proto::base_dir().join("bin");
         std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-        let dst = bin.join("claude-term.exe");
+        let dst = bin.join("scuttle.exe");
         copy_if_changed(&exe, &dst).map_err(|e| format!("could not stage daemon binary: {e}"))?;
-        let ct = src_dir.join("ct.exe");
+        let ct = src_dir.join("scut.exe");
         if ct.is_file() {
-            let _ = copy_if_changed(&ct, &bin.join("ct.exe"));
+            let _ = copy_if_changed(&ct, &bin.join("scut.exe"));
         }
         dst
     };
     let build = |breakaway: bool| {
         let mut c = std::process::Command::new(&dst);
         c.arg("--daemon");
-        if std::env::var_os("CLAUDE_TERM_DEV").is_some() {
+        if std::env::var_os("SCUTTLE_DEV").is_some() {
             c.arg("--dev");
         }
         c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -163,8 +163,8 @@ impl Client {
         let ver = w["ver"].as_u64().unwrap_or(0) as u32;
         if ver != proto::VERSION {
             return Err(format!(
-                "A claude-term session daemon of a different version (v{ver}, this window is v{}) is running. \
-                 Quit it with `claude-term.exe --kill-daemon` (this closes its sessions) and start again.",
+                "A scuttle session daemon of a different version (v{ver}, this window is v{}) is running. \
+                 Quit it with `scuttle.exe --kill-daemon` (this closes its sessions) and start again.",
                 proto::VERSION
             ));
         }

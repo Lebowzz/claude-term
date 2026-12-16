@@ -1,34 +1,57 @@
-# claude-term
+<p align="center"><img src="assets/icon.png" width="96" alt="Scuttle"></p>
 
-A Windows terminal multiplexer written in Rust, built around Claude Code.
-Tabs, splits and a PTY-backed terminal, plus live visibility into Claude sessions and their subagents,
-and **sessions that survive closing the window** (a background daemon owns the shells, like tmux).
+# Scuttle
 
-## Run
+**A fast, tiny Windows terminal built for [Claude Code](https://claude.com/claude-code).**
+Tabs and splits like tmux, sessions that survive closing the window, and a live, animated overview of your Claude
+session and every subagent it spawns, with the project's git graph underneath.
 
-```powershell
-.\run.ps1          # builds and runs the release build
-```
+<p align="center"><img src="docs/screenshot.png" alt="Scuttle: a shell pane, a Claude session with two subagents, and the git graph" width="900"></p>
+<p align="center"><sub>A demo session with synthetic Claude events, in a scratch git repo. The UI is the real thing.</sub></p>
 
-Requires Rust (GNU toolchain) and a MinGW-w64 toolchain on PATH; `run.ps1` expects them at
-`%USERPROFILE%\.cargo\bin` and `%USERPROFILE%\toolchains\winlibs\mingw64\bin`.
+## Install
+
+1. Download **[Scuttle-Setup.exe](https://github.com/Lebowzz/scuttle/releases/latest/download/Scuttle-Setup.exe)**
+   from the [latest release](https://github.com/Lebowzz/scuttle/releases/latest) and run it.
+2. Open **Scuttle** from the Start Menu. Right-click its taskbar icon and choose *Pin to taskbar* to keep it there.
+
+It installs for your user only (no admin rights, nothing system-wide) into `%LOCALAPPDATA%\Programs\Scuttle`, adds a
+Start Menu shortcut, and shows up under *Settings > Apps* so you can uninstall it normally.
+You need Windows 10 (1809) or newer, and [Claude Code](https://claude.com/claude-code) installed if you want the agent
+features (the terminal works without it).
+
+> **Windows SmartScreen will warn you** ("Windows protected your PC") because the installer is not code-signed yet.
+> Click *More info*, then *Run anyway*. If you would rather not trust a binary, every release lists the file's SHA-256, and
+> the whole thing builds from this repo: see [Build from source](#build-from-source).
+
+Silent install and uninstall: `Scuttle-Setup.exe /S` and `"%LOCALAPPDATA%\Programs\Scuttle\uninstall.exe" /uninstall /S`.
+
+## Why
+
+- **Made for Claude Code.** Open a pane, type `claude`. Scuttle tells Claude it is inside Scuttle and how to use it, and
+  nothing is written to your own Claude settings.
+- **See your agents.** An animated pixel critter per session and per subagent (working, needs you, idle, done), what each
+  is doing, the current tool, time and tool-call counts, laid out as an org chart.
+- **Sessions survive.** A small background daemon owns your shells. Close the window, reopen it, and your tabs, splits,
+  scrollback and running Claude sessions are right where you left them.
+- **Light.** About 6 MB on disk and roughly 100 MB of RAM for the window.
 
 ## Sessions survive the window
 
-`claude-term.exe` is a window that attaches to a background daemon (`claude-term.exe --daemon`, started automatically).
+`scuttle.exe` is a window that attaches to a background daemon (`scuttle.exe --daemon`, started automatically).
 The daemon owns every shell and a terminal emulator per pane. Closing the window only *detaches*: shells and Claude
 sessions keep running, output produced meanwhile is kept, and the next window restores tabs, splits, screen,
-scrollback and the agent overview. `Ctrl+Shift+Q` (twice) ends everything; `claude-term.exe --kill-daemon` does too.
-The daemon listens on 127.0.0.1 only, protected by a random token in `%LOCALAPPDATA%\claude-term\daemon.json`.
+scrollback and the agent overview. `Ctrl+Shift+Q` (twice) ends everything; `scuttle.exe --kill-daemon` does too.
+The daemon listens on 127.0.0.1 only, protected by a random token in `%LOCALAPPDATA%\scuttle\daemon.json`.
 Limits: restore is a screen snapshot (no re-wrapping of old scrollback; under a full-screen app only its screen is
-restored); `ct ctl` commands issued while detached are dropped; only one window is attached at a time.
+restored); `scut ctl` commands issued while detached are dropped; only one window is attached at a time.
 
 ## Footprint
 
 Release build: ~6 MB exe; window ~95 MB RAM at idle (~110 MB after 20k lines and several panes), session daemon
 ~20-30 MB, ~0.2% CPU idle. It renders with OpenGL (not wgpu: that alone cost ~250 MB), with vsync off and frames paced by
 the app, and release builds use LTO + strip. Scrollback is 5k lines per pane. A slim stats strip in the agents panel
-shows live CPU (60 s graph), RAM, claude-term's own memory and free disk.
+shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
 
 ## What it does
 
@@ -44,8 +67,8 @@ shows live CPU (60 s graph), RAM, claude-term's own memory and free disk.
     uncommitted changes) when the project is a git repo.
   - A live feed window opens for every subagent, side by side in a strip under the parent pane.
   - "Needs you" banner + tab highlight when a permission prompt is waiting (`Ctrl+Shift+J` jumps to it).
-- **For Claude to use** (on PATH inside the terminal as `ct`):
-  `ct ctl run --name dev <cmd>` (side pane), `ct ctl split [h|v] [cmd]`, `ct ctl notify "msg"`, `ct ctl title "x"`.
+- **For Claude to use** (on PATH inside the terminal as `scut`):
+  `scut ctl run --name dev <cmd>` (side pane), `scut ctl split [h|v] [cmd]`, `scut ctl notify "msg"`, `scut ctl title "x"`.
 
 ## Shortcuts
 
@@ -65,9 +88,9 @@ shows live CPU (60 s graph), RAM, claude-term's own memory and free disk.
 
 ## How the Claude integration works
 
-`src/integration.rs` creates a per-run directory in `%TEMP%\claude-term\<pid>` with a hooks `settings.json`
+`src/integration.rs` creates a per-run directory in `%TEMP%\scuttle\<pid>` with a hooks `settings.json`
 (passed via `claude --settings`), a system-prompt file, and an `init.ps1` that defines the `claude` wrapper.
-Hook payloads are forwarded by `ct hook` into `events/<pane>.jsonl`, tailed by the app and applied to
+Hook payloads are forwarded by `scut hook` into `events/<pane>.jsonl`, tailed by the app and applied to
 sessions in `src/events.rs` (pure logic, unit-tested). Because Claude Code has no hook for some transitions
 (e.g. rejecting a permission prompt), hook state is reconciled against what is on screen
 (`Session::reconcile`). Claude subcommands (`claude mcp`, `claude update`, ...) pass through untouched.
@@ -76,13 +99,31 @@ sessions in `src/events.rs` (pure logic, unit-tested). Because Claude Code has n
 
 ```powershell
 cargo test                       # layout, event handling, state reconciliation
-$env:CLAUDE_TERM_DEV = 1         # enables test automation: ct ctl send|key|dump|shot|tab|split_h|...
+$env:SCUTTLE_DEV = 1         # enables test automation: scut ctl send|key|dump|shot|tab|split_h|...
 tools\e2e.ps1                    # helpers to drive a running instance (off-screen, never steals focus)
 ```
 
-In dev mode the window opens inactive and off-screen, and `ct ctl shot <file>` writes a PNG of the app's own frame.
+In dev mode the window opens inactive and off-screen, and `scut ctl shot <file>` writes a PNG of the app's own frame.
 
 ## Not built yet
 
 Saved/named layouts, command palette, config file / themes,
 scrollback search, showing subagent reasoning text (only tool calls are shown).
+
+## Build from source
+
+You need Rust (the GNU toolchain) and a MinGW-w64 toolchain on `PATH` (`windres` is used to embed the icon).
+
+```powershell
+cargo build --release -j 2        # -> target\release\scuttle.exe and scut.exe
+.\run.ps1                         # build and run
+.\tools\release.ps1               # also builds the installer -> dist\Scuttle-Setup.exe (+ SHA-256)
+```
+
+Layout: `src/` is the app (`daemon.rs` owns the shells, `client.rs`/`app.rs` are the window, `integration.rs` is the
+Claude glue, `events.rs` the agent state machine), `src/bin/scut.rs` is the helper CLI that Claude and the hooks call,
+and `installer/` is the installer, a standalone crate that embeds the two exes.
+
+## License
+
+No license has been chosen yet, so the code is source-available to read but not yet open for reuse.

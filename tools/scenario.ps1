@@ -1,12 +1,12 @@
-# Dev tool: launch claude-term, replay a synthetic multi-agent session, screenshot the app window only.
+# Dev tool: launch scuttle, replay a synthetic multi-agent session, screenshot the app window only.
 # usage: scenario.ps1 -Out C:\path\name   (writes name-1.png, name-2.png)
-param([string]$Out = "$env:TEMP\ct-shots\run", [string]$Exe = "C:\terminal\target\debug\claude-term.exe")
+param([string]$Out = "$env:TEMP\ct-shots\run", [string]$Exe = "C:\terminal\target\debug\scuttle.exe")
 . "$PSScriptRoot\replay.ps1"
 New-Item -ItemType Directory (Split-Path $Out) -Force | Out-Null
-Remove-Item "$env:TEMP\claude-term" -Recurse -Force -EA SilentlyContinue
+Remove-Item "$env:TEMP\scuttle" -Recurse -Force -EA SilentlyContinue
 $p = Start-Process $Exe -PassThru
 $dir = $null
-for ($i = 0; $i -lt 60 -and !$dir; $i++) { Start-Sleep -Milliseconds 100; $dir = (Get-ChildItem "$env:TEMP\claude-term" -Directory -EA SilentlyContinue | Select -First 1).FullName }
+for ($i = 0; $i -lt 60 -and !$dir; $i++) { Start-Sleep -Milliseconds 100; $dir = (Get-ChildItem "$env:TEMP\scuttle" -Directory -EA SilentlyContinue | Select -First 1).FullName }
 Start-Sleep 3
 $f = "$dir\events\1.jsonl"; New-Item -ItemType Directory "$dir\events" -Force | Out-Null
 $sid = "s1"

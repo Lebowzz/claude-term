@@ -1,0 +1,15 @@
+[package]
+name = "scuttle-setup"
+version = "0.1.0"
+edition = "2024"
+description = "Installer for Scuttle (per-user, no admin rights)"
+
+# Standalone: not part of the main crate's build.
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

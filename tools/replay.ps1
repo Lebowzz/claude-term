@@ -1,4 +1,4 @@
-# Dev tool: feed synthetic hook events to a running claude-term pane.
+# Dev tool: feed synthetic hook events to a running scuttle pane.
 # dot-source then call Send-Ev. Requires $script:EvFile.
 function Send-Ev([hashtable]$p, [string]$file) {
   $line = (@{ pane = 1; p = $p } | ConvertTo-Json -Compress -Depth 6)
