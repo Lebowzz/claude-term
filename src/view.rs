@@ -66,7 +66,9 @@ fn resolve(c: Color, is_fg: bool, bold: bool) -> Color32 {
     }
 }
 
-pub fn paint(ui: &mut Ui, pane: &Pane, rect: Rect, focused: bool, show_tag: bool, attention: bool) {
+/// Returns the left edge of what occupies the pane's top-right corner (the name tag, else the pane's right edge),
+/// so the caller can put more there.
+pub fn paint(ui: &mut Ui, pane: &Pane, rect: Rect, focused: bool, show_tag: bool, attention: bool) -> f32 {
     let (cw, ch) = cell_size(ui);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG);
@@ -214,7 +216,9 @@ pub fn paint(ui: &mut Ui, pane: &Pane, rect: Rect, focused: bool, show_tag: bool
         let fill = if focused { Color32::from_rgba_unmultiplied(70, 90, 160, 200) } else { Color32::from_rgba_unmultiplied(50, 52, 60, 190) };
         ui.painter().rect_filled(tag, 6.0, fill);
         ui.painter().galley(tag.min + vec2(6.0, 2.0), g, Color32::WHITE);
+        return tag.left();
     }
+    rect.right()
 }
 
 fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {

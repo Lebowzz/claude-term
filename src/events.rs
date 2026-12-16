@@ -36,6 +36,38 @@ pub enum Action {
     Notify(String),
     /// Needs the user right now; the notice disappears once the agent stops waiting.
     Attention(String),
+    /// Claude wrote or edited a markdown / HTML file; `new` if this chat had not touched it before.
+    DocWritten { path: std::path::PathBuf, new: bool },
+}
+
+/// The .md / .html file a successful Write / Edit / MultiEdit produced, from a PostToolUse payload.
+/// Relative paths are resolved against the payload's (else the session's) working directory.
+pub fn written_doc(p: &Value, session_cwd: &str) -> Option<std::path::PathBuf> {
+    if p["hook_event_name"].as_str() != Some("PostToolUse") || !matches!(p["tool_name"].as_str(), Some("Write" | "Edit" | "MultiEdit")) {
+        return None;
+    }
+    let r = &p["tool_response"];
+    let failed = r["success"] == Value::Bool(false)
+        || r["is_error"] == Value::Bool(true)
+        || r["error"].as_str().is_some_and(|e| !e.is_empty())
+        || r.as_str().is_some_and(|t| t.trim_start().starts_with("Error"));
+    if failed {
+        return None;
+    }
+    let raw = p["tool_input"]["file_path"].as_str().or(r["filePath"].as_str()).filter(|f| !f.trim().is_empty())?;
+    let raw = if cfg!(windows) { raw.trim().replace('/', "\\") } else { raw.trim().to_string() };
+    let mut path = std::path::PathBuf::from(raw);
+    if !crate::docview::is_doc(&path) {
+        return None;
+    }
+    if path.is_relative() {
+        let cwd = p["cwd"].as_str().filter(|c| !c.is_empty()).unwrap_or(session_cwd);
+        if cwd.is_empty() {
+            return None;
+        }
+        path = std::path::Path::new(cwd).join(path);
+    }
+    Some(path)
 }
 
 
@@ -45,6 +77,12 @@ pub fn apply(sess: &mut Session, p: &Value) -> Vec<Action> {
     let agent_id = p["agent_id"].as_str().map(|s| s.to_string());
     let agent_type = p["agent_type"].as_str().unwrap_or("agent").to_string();
     let mut actions: Vec<Action> = Vec::new();
+    // Documents count for the chat whichever agent wrote them (even helper agents without a card).
+    if let Some(path) = written_doc(p, &sess.cwd) {
+        let by = agent_id.as_ref().map(|_| p["agent_type"].as_str().filter(|t| !t.is_empty()).unwrap_or("subagent").to_string());
+        let new = sess.note_doc(path.clone(), by);
+        actions.push(Action::DocWritten { path, new });
+    }
     if let Some(tp) = p["transcript_path"].as_str().filter(|t| !t.is_empty()) {
         sess.transcript = tp.to_string();
     }
@@ -322,5 +360,108 @@ mod tests {
         let d = tool_detail("Bash", &json!({"command": long})).unwrap();
         assert!(d.chars().count() <= 71 && d.ends_with('…'));
         assert!(tool_detail("Unknown", &json!({})).is_none());
+    }
+    fn wrote(tool: &str, path: &str, extra: Value) -> Value {
+        let mut v = ev("PostToolUse", json!({"tool_name": tool, "tool_input": {"file_path": path}}));
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        v
+    }
+
+    fn doc_names(s: &Session) -> Vec<String> {
+        s.docs.iter().map(|d| d.path.file_name().unwrap().to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn docs_are_collected_from_successful_writes_and_edits_only() {
+        let mut s = sess();
+        apply(&mut s, &wrote("Write", "C:\\proj\\report.md", json!({})));
+        apply(&mut s, &wrote("Edit", "C:\\proj\\page.HTML", json!({})));
+        apply(&mut s, &wrote("MultiEdit", "C:\\proj\\notes.markdown", json!({})));
+        // Not documents, not writing tools, or not finished.
+        apply(&mut s, &wrote("Write", "C:\\proj\\main.rs", json!({})));
+        apply(&mut s, &wrote("Read", "C:\\proj\\other.md", json!({})));
+        apply(&mut s, &ev("PreToolUse", json!({"tool_name":"Write","tool_input":{"file_path":"C:\\proj\\pending.md"}})));
+        // Failures reported in the payload.
+        apply(&mut s, &wrote("Write", "C:\\proj\\f1.md", json!({"tool_response": {"success": false}})));
+        apply(&mut s, &wrote("Edit", "C:\\proj\\f2.md", json!({"tool_response": {"error": "String to replace not found"}})));
+        apply(&mut s, &wrote("Edit", "C:\\proj\\f3.md", json!({"tool_response": "Error: file has not been read yet"})));
+        assert_eq!(doc_names(&s), ["notes.markdown", "page.HTML", "report.md"]);
+        assert_eq!(s.docs_unseen(), 3);
+    }
+
+    #[test]
+    fn docs_dedupe_by_path_and_an_edit_moves_to_the_top() {
+        let mut s = sess();
+        let acts = apply(&mut s, &wrote("Write", "C:\\proj\\a.md", json!({})));
+        assert!(matches!(acts.as_slice(), [Action::DocWritten { new: true, .. }]));
+        apply(&mut s, &wrote("Write", "C:\\proj\\b.md", json!({})));
+        s.mark_docs_seen();
+        // Same file, other spelling (case, slashes): one entry, back on top and unseen again.
+        let acts = apply(&mut s, &wrote("Edit", "c:/PROJ/a.md", json!({})));
+        assert!(matches!(acts.as_slice(), [Action::DocWritten { new: false, .. }]));
+        assert_eq!(s.docs.len(), 2);
+        assert_eq!(doc_names(&s), ["a.md", "b.md"]);
+        assert!(s.docs[0].unseen && !s.docs[1].unseen);
+    }
+
+    #[test]
+    fn docs_are_capped_most_recent_first() {
+        let mut s = sess();
+        for i in 0..(crate::agents::DOCS_CAP + 5) {
+            apply(&mut s, &wrote("Write", &format!("C:\\proj\\d{i}.md"), json!({})));
+        }
+        assert_eq!(s.docs.len(), crate::agents::DOCS_CAP);
+        assert_eq!(doc_names(&s)[0], format!("d{}.md", crate::agents::DOCS_CAP + 4));
+        assert_eq!(doc_names(&s).last().unwrap(), "d5.md");
+    }
+
+    #[test]
+    fn relative_doc_paths_resolve_against_the_working_directory() {
+        let mut s = sess();
+        apply(&mut s, &wrote("Write", "docs/plan.md", json!({})));
+        apply(&mut s, &wrote("Write", "out.html", json!({"cwd": "D:\\other"})));
+        assert_eq!(s.docs[1].path, std::path::Path::new("C:\\proj").join("docs\\plan.md"));
+        assert_eq!(s.docs[0].path, std::path::Path::new("D:\\other").join("out.html"));
+    }
+
+    #[test]
+    fn docs_written_by_subagents_belong_to_the_chat_and_name_the_agent() {
+        let mut s = sess();
+        launch_two(&mut s);
+        apply(&mut s, &wrote("Write", "C:\\proj\\findings.md", json!({"agent_id":"a1","agent_type":"Explore"})));
+        // A helper agent without a card still produced a file in this chat.
+        let acts = apply(&mut s, &wrote("Write", "C:\\proj\\helper.md", json!({"agent_id":"zzz"})));
+        assert!(matches!(acts.as_slice(), [Action::DocWritten { new: true, .. }]));
+        apply(&mut s, &wrote("Write", "C:\\proj\\summary.md", json!({})));
+        assert_eq!(doc_names(&s), ["summary.md", "helper.md", "findings.md"]);
+        assert_eq!(s.docs[2].by.as_deref(), Some("Explore"));
+        assert_eq!(s.docs[1].by.as_deref(), Some("subagent"));
+        assert_eq!(s.docs[0].by, None);
+        assert_eq!(s.subs.len(), 2, "no card for the helper agent");
+    }
+
+    #[test]
+    fn replayed_history_rebuilds_the_list_without_new_highlights() {
+        // What the window does on attach: replay every past event, then mark the rebuilt list as seen.
+        let history = [
+            ev("SessionStart", json!({})),
+            wrote("Write", "C:\\proj\\a.md", json!({})),
+            wrote("Write", "C:\\proj\\b.html", json!({})),
+            wrote("Edit", "C:\\proj\\a.md", json!({})),
+        ];
+        let mut s = sess();
+        for p in &history {
+            apply(&mut s, p);
+        }
+        s.mark_docs_seen();
+        assert_eq!(doc_names(&s), ["a.md", "b.html"]);
+        assert_eq!(s.docs_unseen(), 0);
+        // Live events after the replay highlight again.
+        apply(&mut s, &wrote("Edit", "C:\\proj\\b.html", json!({})));
+        assert_eq!(s.docs_unseen(), 1);
+        s.mark_doc_seen(std::path::Path::new("C:/proj/B.html"));
+        assert_eq!(s.docs_unseen(), 0);
     }
 }

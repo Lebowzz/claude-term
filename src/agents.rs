@@ -80,6 +80,27 @@ pub struct Session {
     /// Consecutive screen checks that disagreed with a Waiting state / a Working state.
     pub waiting_mismatch: u8,
     pub working_mismatch: u8,
+    /// Markdown / HTML files written or edited in this chat (by Claude or a subagent), most recent first.
+    pub docs: Vec<ChatDoc>,
+}
+
+/// A document Claude produced in a chat, offered in the pane's doc picker.
+#[derive(Clone, Debug)]
+pub struct ChatDoc {
+    pub path: std::path::PathBuf,
+    /// Case- and separator-insensitive form of the path, for dedupe.
+    key: String,
+    /// Subagent type that wrote it last (None: the main conversation).
+    pub by: Option<String>,
+    /// Written or changed since the user last opened it.
+    pub unseen: bool,
+}
+
+/// Most documents remembered per chat.
+pub const DOCS_CAP: usize = 20;
+
+pub fn doc_key(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
 impl Session {
@@ -93,6 +114,38 @@ impl Session {
             transcript: String::new(),
             waiting_mismatch: 0,
             working_mismatch: 0,
+            docs: Vec::new(),
+        }
+    }
+
+    /// Remember a document written in this chat: it moves to the top (deduped by path) and counts as unseen.
+    /// Returns true if it was not in the list yet.
+    pub fn note_doc(&mut self, path: std::path::PathBuf, by: Option<String>) -> bool {
+        let key = doc_key(&path);
+        let old = self.docs.iter().position(|d| d.key == key);
+        if let Some(i) = old {
+            self.docs.remove(i);
+        }
+        self.docs.insert(0, ChatDoc { path, key, by, unseen: true });
+        self.docs.truncate(DOCS_CAP);
+        old.is_none()
+    }
+
+    pub fn docs_unseen(&self) -> usize {
+        self.docs.iter().filter(|d| d.unseen).count()
+    }
+
+    /// The user opened this file (from the picker or any other way).
+    pub fn mark_doc_seen(&mut self, path: &std::path::Path) {
+        let key = doc_key(path);
+        for d in self.docs.iter_mut().filter(|d| d.key == key) {
+            d.unseen = false;
+        }
+    }
+
+    pub fn mark_docs_seen(&mut self) {
+        for d in &mut self.docs {
+            d.unseen = false;
         }
     }
 
