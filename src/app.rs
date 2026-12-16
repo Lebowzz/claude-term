@@ -1,22 +1,24 @@
 //! Application state: tabs, panes, Claude sessions, shortcuts and the agents panel.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, FontId, Key, Modifiers, Rect, RichText, Sense, Ui, pos2, vec2};
 use serde_json::Value;
 
-use crate::agents::{Agent, AgentState, Session};
+use crate::agents::{Agent, AgentState, Session, model_label};
 use crate::events::{trunc, Action};
 use crate::gitview;
 use crate::sysstats;
 use crate::claude::{self, ClaudeState, Detected};
+use crate::docview::{self, Doc, DocAction};
 use crate::client::Client;
 use crate::integration::Integration;
 use crate::layout::{self, Dir, Node, PaneId};
 use crate::mascot::{self, state_color, state_label};
 use crate::terminal::Pane;
+use crate::update;
 use crate::view;
 
 struct Tab {
@@ -50,6 +52,13 @@ pub struct App {
     details: HashMap<PaneId, Detected>,
     sessions: HashMap<PaneId, Session>,
     feeds: HashMap<PaneId, Feed>,
+    /// Markdown / HTML viewers (`scut open`, or files dropped on the window); in a tab or in their own window.
+    /// Shared with the detached windows, which egui draws in their own (deferred) callbacks.
+    docs: HashMap<PaneId, Arc<Mutex<Doc>>>,
+    /// Toolbar actions from detached windows, applied by the main window.
+    doc_outbox: Arc<Mutex<Vec<(PaneId, DocAction)>>>,
+    next_doc: u64,
+    icon: Arc<egui::IconData>,
     /// Last side pane (feed or `scut ctl run`) opened next to a given pane, so new ones stack.
     side_anchor: HashMap<PaneId, PaneId>,
     notices: VecDeque<Notice>,
@@ -71,13 +80,26 @@ pub struct App {
     pending_close: Vec<PaneId>,
     /// Test automation (SCUTTLE_DEV=1): lets `scut ctl send|key|dump|tab|claude_tab|close` drive the UI.
     dev: bool,
+    /// Dev-mode synthetic pointer events (`scut ctl mouse`), fed to egui one batch per frame.
+    dev_input: VecDeque<Vec<egui::Event>>,
     last_detect: Instant,
     last_poll: Instant,
+    last_model_scan: Instant,
     error: Option<String>,
+    updater: update::Updater,
+    /// Ask before an update that restarts sessions while Claude is busy.
+    update_prompt: bool,
+    /// Apply the pending update as soon as every Claude session is idle.
+    update_when_idle: bool,
+    update_relaunching: bool,
+    /// Saved layout to rebuild in a fresh daemon (after an update that restarted sessions).
+    restore_from: Option<Value>,
 }
 
 /// Ids of subagent feed windows (not backed by a shell) live far above daemon pane ids.
 const FEED_BASE: u64 = 1 << 48;
+/// Ids of document viewers, above the feeds.
+const DOC_BASE: u64 = 1 << 49;
 
 const SHIFT_CTRL: Modifiers = Modifiers { ctrl: true, shift: true, ..Modifiers::NONE };
 
@@ -103,6 +125,18 @@ impl App {
                 let _ = std::fs::write(std::env::temp_dir().join("ct-gl.txt"), info);
             }
         }
+        // An update that changes the daemon protocol left the layout on disk: end the old daemon (its sessions
+        // can't be attached by this version) and rebuild everything in a fresh one.
+        let mut restore_from = None;
+        if std::fs::remove_file(update::resume_marker()).is_ok() {
+            restore_from = std::fs::read_to_string(update::saved_workspace()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            for _ in 0..50 {
+                if !crate::client::shutdown_daemon() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         let (client, integ, err) = match Client::connect(&cc.egui_ctx) {
             Ok(c) => {
                 let i = Integration::attach(c.welcome.run_dir.clone());
@@ -118,6 +152,10 @@ impl App {
             details: HashMap::new(),
             sessions: HashMap::new(),
             feeds: HashMap::new(),
+            docs: HashMap::new(),
+            doc_outbox: Arc::new(Mutex::new(Vec::new())),
+            next_doc: 0,
+            icon: Arc::new(crate::window_icon()),
             side_anchor: HashMap::new(),
             notices: VecDeque::new(),
             integ,
@@ -136,9 +174,16 @@ impl App {
             last_waiting: 0,
             pending_close: Vec::new(),
             dev: std::env::var_os("SCUTTLE_DEV").is_some(),
+            dev_input: VecDeque::new(),
             last_detect: Instant::now(),
             last_poll: Instant::now(),
+            last_model_scan: Instant::now(),
             error: None,
+            updater: update::Updater::new(true),
+            update_prompt: false,
+            update_when_idle: false,
+            update_relaunching: false,
+            restore_from,
         };
         if let Some(e) = &err {
             let _ = std::fs::create_dir_all(crate::proto::base_dir());
@@ -186,7 +231,13 @@ impl App {
                 self.panes.insert(id, Pane::new(id, h, client.clone(), claude, label));
             }
         }
-        self.restore_layout(&ws);
+        match self.restore_from.take().filter(|_| client.welcome.panes.is_empty()) {
+            Some(saved) => {
+                let ws = self.respawn_from(&saved);
+                self.restore_layout(&ws);
+            }
+            None => self.restore_layout(&ws),
+        }
         // Hook events written while we were away rebuild the agent overview (without re-raising banners).
         let (events, _) = self.integ.poll();
         for (pane, p) in events {
@@ -210,6 +261,50 @@ impl App {
         }
     }
 
+    /// Recreate the panes of a saved layout in a fresh daemon: shells start in their last directory and
+    /// Claude panes resume their conversation. Returns the layout rewritten for the new pane ids.
+    fn respawn_from(&mut self, saved: &Value) -> Value {
+        let cd = |dir: &str| format!("Set-Location -LiteralPath '{}'; ", dir.replace('\'', "''"));
+        let mut ids: HashMap<PaneId, PaneId> = HashMap::new();
+        let mut meta_out = serde_json::Map::new();
+        for t in saved["tabs"].as_array().into_iter().flatten() {
+            let Ok(root) = serde_json::from_value::<Node>(t["root"].clone()) else { continue };
+            let mut leaves = Vec::new();
+            root.leaves(&mut leaves);
+            for old in leaves {
+                let meta = &saved["panes"][old.to_string()];
+                if meta.is_null() || ids.contains_key(&old) {
+                    continue; // feeds and documents are not shells
+                }
+                let label = meta["label"].as_str().map(String::from);
+                let (cmd, claude) = match (meta["claude_session"].as_str(), meta["claude_cwd"].as_str().or(meta["cwd"].as_str())) {
+                    (Some(sid), dir) => (Some(format!("{}claude --resume {sid}", dir.map(cd).unwrap_or_default())), true),
+                    (None, dir) => (dir.map(|d| cd(d).trim_end_matches("; ").to_string()), false),
+                };
+                if let Some(new) = self.spawn_pane(cmd.as_deref(), claude, label) {
+                    ids.insert(old, new);
+                    meta_out.insert(new.to_string(), meta.clone());
+                }
+            }
+        }
+        let map = |id: PaneId| ids.get(&id).copied().unwrap_or(u64::MAX);
+        let tabs: Vec<Value> = saved["tabs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                let mut root = serde_json::from_value::<Node>(t["root"].clone()).ok()?;
+                root.map_ids(&map);
+                Some(serde_json::json!({ "name": t["name"], "root": root, "focused": t["focused"].as_u64().map(map), "zoom": t["zoom"].as_u64().map(map) }))
+            })
+            .collect();
+        let detached: Vec<Value> = saved["docs"].as_array().into_iter().flatten().filter(|d| d["detached"].as_bool() == Some(true)).cloned().collect();
+        serde_json::json!({
+            "tabs": tabs, "active": saved["active"], "panes": meta_out, "auto_feed": saved["auto_feed"],
+            "feeds": [], "anchors": [], "docs": detached, "next_feed": saved["next_feed"], "next_doc": saved["next_doc"],
+        })
+    }
+
     fn restore_layout(&mut self, ws: &Value) {
         self.auto_feed = ws["auto_feed"].as_bool().unwrap_or(true);
         self.next_feed = ws["next_feed"].as_u64().unwrap_or(0);
@@ -221,6 +316,17 @@ impl App {
                 }
             }
         }
+        self.next_doc = ws["next_doc"].as_u64().unwrap_or(0);
+        let mut doc_meta: HashMap<PaneId, String> = HashMap::new();
+        for d in ws["docs"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(path)) = (d["id"].as_u64(), d["path"].as_str()) {
+                if d["detached"].as_bool().unwrap_or(false) {
+                    self.docs.insert(id, shared(Doc::open(path.into(), true)));
+                } else {
+                    doc_meta.insert(id, path.to_string());
+                }
+            }
+        }
         for t in ws["tabs"].as_array().into_iter().flatten() {
             let Ok(root) = serde_json::from_value::<Node>(t["root"].clone()) else { continue };
             let mut leaves = Vec::new();
@@ -228,7 +334,7 @@ impl App {
             let mut root = Some(root);
             for id in leaves {
                 // shells that exited while we were away are gone from the daemon; drop them from the layout
-                if !(self.panes.contains_key(&id) || feed_meta.contains_key(&id)) {
+                if !(self.panes.contains_key(&id) || feed_meta.contains_key(&id) || doc_meta.contains_key(&id)) {
                     root = root.and_then(|r| r.remove(id));
                 }
             }
@@ -243,6 +349,9 @@ impl App {
             for id in &lv {
                 if let Some((parent, agent_id)) = feed_meta.get(id) {
                     self.feeds.insert(*id, Feed { parent: *parent, agent_id: agent_id.clone(), done_at: None });
+                }
+                if let Some(path) = doc_meta.get(id) {
+                    self.docs.insert(*id, shared(Doc::open(path.into(), false)));
                 }
             }
             let name = t["name"].as_str().unwrap_or("shell").to_string();
@@ -272,7 +381,18 @@ impl App {
         let panes: serde_json::Map<String, Value> = self
             .panes
             .iter()
-            .map(|(id, p)| (id.to_string(), serde_json::json!({ "label": p.label, "claude": p.launched_claude })))
+            .map(|(id, p)| {
+                let sess = self.sessions.get(id);
+                let v = serde_json::json!({
+                    "label": p.label,
+                    "claude": p.launched_claude,
+                    // what a restarting update needs to bring the pane back
+                    "cwd": self.pane_cwd.get(id),
+                    "claude_session": sess.map(|s| &s.session_id).filter(|s| !s.is_empty()),
+                    "claude_cwd": sess.map(|s| &s.cwd).filter(|s| !s.is_empty()),
+                });
+                (id.to_string(), v)
+            })
             .collect();
         serde_json::json!({
             "tabs": self.tabs.iter().map(|t| serde_json::json!({ "name": t.name, "root": t.root, "focused": t.focused, "zoom": t.zoom })).collect::<Vec<_>>(),
@@ -282,6 +402,8 @@ impl App {
             "anchors": self.side_anchor.iter().map(|(k, v)| serde_json::json!([k, v])).collect::<Vec<_>>(),
             "auto_feed": self.auto_feed,
             "next_feed": self.next_feed,
+            "docs": self.docs.iter().map(|(id, d)| { let d = d.lock().unwrap(); serde_json::json!({ "id": id, "path": d.path, "detached": d.detached }) }).collect::<Vec<_>>(),
+            "next_doc": self.next_doc,
         })
     }
 
@@ -347,9 +469,7 @@ impl App {
         self.remove_pane(id);
         self.details.remove(&id);
         self.feeds.remove(&id);
-        if self.panes.contains_key(&id) || self.sessions.contains_key(&id) {
-            // (sessions are keyed by PTY pane id)
-        }
+        self.docs.remove(&id);
         let session_pane = self.sessions.remove(&id).map(|_| id);
         if let Some(p) = session_pane {
             let orphans: Vec<PaneId> = self.feeds.iter().filter(|(_, f)| f.parent == p).map(|(i, _)| *i).collect();
@@ -357,6 +477,11 @@ impl App {
                 self.close_pane(o);
             }
         }
+        self.unplace(id);
+    }
+
+    /// Take a pane out of its tab's layout (closing the tab if it was the last one there).
+    fn unplace(&mut self, id: PaneId) {
         let Some(ti) = self.tab_of(id) else { return };
         let tab = self.tabs.remove(ti);
         match tab.root.remove(id) {
@@ -373,6 +498,111 @@ impl App {
             }
         }
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
+    }
+
+    /// Show a markdown / HTML file beside `near` (or bring it forward if it is already open).
+    fn open_doc(&mut self, near: PaneId, path: std::path::PathBuf) {
+        if let Some((id, detached)) = self.docs.iter().map(|(i, d)| (*i, d.lock().unwrap())).find(|(_, d)| d.path == path).map(|(i, d)| (i, d.detached)) {
+            if detached {
+                self.ctx.send_viewport_cmd_to(doc_viewport(id), egui::ViewportCommand::Focus);
+            } else if let Some(ti) = self.tab_of(id) {
+                self.active = ti;
+            }
+            return;
+        }
+        let id = DOC_BASE + self.next_doc;
+        self.next_doc += 1;
+        self.docs.insert(id, shared(Doc::open(path, false)));
+        self.place_doc(id, near);
+    }
+
+    /// Put a doc into the layout to the right of `near` (or of the active tab's focused pane).
+    /// Focus stays where it was, so a doc opened by Claude doesn't take the keyboard away from you.
+    fn place_doc(&mut self, id: PaneId, near: PaneId) {
+        let (ti, target) = match self.tab_of(near) {
+            Some(ti) => (ti, near),
+            None => match self.tabs.get(self.active) {
+                Some(t) => (self.active, t.focused),
+                None => {
+                    self.tabs.push(Tab { name: "docs".into(), root: Node::Leaf(id), focused: id, zoom: None });
+                    self.active = self.tabs.len() - 1;
+                    return;
+                }
+            },
+        };
+        let mut leaves = Vec::new();
+        self.tabs[ti].root.leaves(&mut leaves);
+        // A doc already showing in this tab: stack the new one under it instead of narrowing the shell again.
+        let docked = leaves.iter().copied().filter(|l| *l != id && self.docs.contains_key(l)).max();
+        let tab = &mut self.tabs[ti];
+        let placed = match docked {
+            Some(d) => tab.root.split(d, id, Dir::Vertical, 0.5),
+            None => tab.root.split(target, id, Dir::Horizontal, 0.5),
+        };
+        // Panes inside a feed row / side stack can't be split on their own: put the doc beside the whole tab.
+        if !placed {
+            let old = std::mem::replace(&mut tab.root, Node::Leaf(id));
+            tab.root = Node::Split { dir: Dir::Horizontal, ratio: 0.55, a: Box::new(old), b: Box::new(Node::Leaf(id)) };
+        }
+        tab.zoom = None;
+        self.active = ti;
+    }
+
+    fn doc_action(&mut self, id: PaneId, action: DocAction) {
+        match action {
+            DocAction::None => {}
+            DocAction::Close => self.close_pane(id),
+            DocAction::Detach => {
+                self.unplace(id);
+                if let Some(d) = self.docs.get(&id) {
+                    d.lock().unwrap().detached = true;
+                }
+            }
+            DocAction::Dock => {
+                if let Some(d) = self.docs.get(&id) {
+                    d.lock().unwrap().detached = false;
+                    let near = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0);
+                    self.place_doc(id, near);
+                }
+            }
+        }
+    }
+
+    /// Detached docs, each in its own native window. Deferred viewports: a window repaints only for its own
+    /// input or when its file changes, not every time the main window does.
+    fn doc_windows(&mut self, ctx: &egui::Context) {
+        let pending = std::mem::take(&mut *self.doc_outbox.lock().unwrap());
+        for (id, a) in pending {
+            self.doc_action(id, a);
+        }
+        for id in self.detached_docs() {
+            let Some(doc) = self.docs.get(&id).cloned() else { continue };
+            let title = format!("{} · scuttle", doc.lock().unwrap().title());
+            let mut vb = egui::ViewportBuilder::default().with_title(title).with_icon(self.icon.clone()).with_inner_size([820.0, 900.0]);
+            if self.dev {
+                vb = vb.with_active(false).with_position([-3000.0, 100.0]).with_taskbar(false);
+            }
+            let outbox = self.doc_outbox.clone();
+            ctx.show_viewport_deferred(doc_viewport(id), vb, move |ui, _| {
+                let action = if ui.input(|i| i.viewport().close_requested()) {
+                    DocAction::Close
+                } else {
+                    let mut a = DocAction::None;
+                    egui::CentralPanel::default().frame(egui::Frame::new().fill(view::BG)).show(ui, |ui| a = doc.lock().unwrap().show(ui, id, true));
+                    a
+                };
+                if action != DocAction::None {
+                    outbox.lock().unwrap().push((id, action));
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
+            });
+        }
+    }
+
+    fn detached_docs(&self) -> Vec<PaneId> {
+        let mut ids: Vec<PaneId> = self.docs.iter().filter(|(_, d)| d.lock().unwrap().detached).map(|(i, _)| *i).collect();
+        ids.sort();
+        ids
     }
 
     fn focus_pane(&mut self, id: PaneId) {
@@ -423,7 +653,10 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let mut act: Option<&'static str> = None;
         ctx.input_mut(|i| {
-            let table: [(Modifiers, Key, &'static str); 17] = [
+            let table: [(Modifiers, Key, &'static str); 19] = [
+                // Ctrl+Shift+Tab before Ctrl+Tab so the shifted chord isn't taken as the plain one.
+                (SHIFT_CTRL, Key::Tab, "prev_tab"),
+                (Modifiers::CTRL, Key::Tab, "next_tab"),
                 (SHIFT_CTRL, Key::T, "tab"),
                 (SHIFT_CTRL, Key::N, "claude_tab"),
                 (SHIFT_CTRL, Key::D, "split_h"),
@@ -609,7 +842,22 @@ impl App {
                 }
             }
             "focus" => self.focus_pane(parent),
-            "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" if self.dev => self.dev_cmd(parent, cmd, &args),
+            "open" => {
+                for a in &args {
+                    let mut path = std::path::PathBuf::from(a);
+                    if path.is_relative() {
+                        if let Some(cwd) = self.pane_cwd.get(&parent) {
+                            path = std::path::Path::new(cwd).join(path);
+                        }
+                    }
+                    if docview::is_doc(&path) && path.is_file() {
+                        self.open_doc(parent, path);
+                    } else {
+                        self.notices.push_back(Notice { attention: false, at: Instant::now(), pane: parent, text: trunc(&format!("can't open {a}: not an existing .md or .html file"), 160) });
+                    }
+                }
+            }
+            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" if self.dev => self.dev_cmd(parent, cmd, &args),
             _ => {}
         }
     }
@@ -641,9 +889,21 @@ impl App {
                     let _ = std::fs::write(file, p.visible_lines().join("\n"));
                 }
             }
+            "modes" => {
+                if let (Some(p), Some(file)) = (self.panes.get(&target), args.first()) {
+                    let t = p.term.lock().unwrap();
+                    let _ = std::fs::write(file, format!("{:?} offset={} tab={}/{}", t.mode(), t.grid().display_offset(), self.active, self.tabs.len()));
+                }
+            }
             "shot" => {
                 if let Some(path) = args.first().cloned() {
-                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                    // `shot FILE doc`: the first detached document window instead of the main window.
+                    let docs = self.detached_docs();
+                    let vp = match (args.get(1).map(String::as_str), docs.first()) {
+                        (Some("doc"), Some(&id)) => doc_viewport(id),
+                        _ => egui::ViewportId::ROOT,
+                    };
+                    self.ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
                         let [w, h] = img.size();
                         let _ = image::save_buffer(&path, img.as_raw(), w as u32, h as u32, image::ColorType::Rgba8);
                     })));
@@ -659,6 +919,60 @@ impl App {
                     t.zoom = if t.zoom.is_some() { None } else { Some(t.focused) };
                 }
             }
+            // mouse <move|down|up|rdown|rup|wheelup|wheeldown>[,...] <x> <y>: synthetic pointer input in points (window inactive and
+            // off-screen in dev mode, so real mouse messages are cancelled by Windows' leave tracking).
+            "mouse" => {
+                let (Some(action), Some(x), Some(y)) = (args.first(), args.get(1).and_then(|v| v.parse::<f32>().ok()), args.get(2).and_then(|v| v.parse::<f32>().ok())) else { return };
+                let pos = egui::pos2(x, y);
+                let button = |button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+                // Comma-separated actions play on consecutive frames (e.g. down,up,down,up = double click).
+                for action in action.split(',') {
+                    let mut batch = vec![egui::Event::PointerMoved(pos)];
+                    match action {
+                        "down" => batch.push(button(egui::PointerButton::Primary, true)),
+                        "up" => batch.push(button(egui::PointerButton::Primary, false)),
+                        "rdown" => batch.push(button(egui::PointerButton::Secondary, true)),
+                        "rup" => batch.push(button(egui::PointerButton::Secondary, false)),
+                        "wheelup" | "wheeldown" => batch.push(egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Line,
+                            delta: egui::vec2(0.0, if action == "wheelup" { 1.0 } else { -1.0 }),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Wheel,
+                            modifiers: Modifiers::NONE,
+                        }),
+                        _ => {}
+                    }
+                    self.dev_input.push_back(batch);
+                }
+                self.ctx.request_repaint();
+            }
+            // chord <ctrl-tab|ctrl-shift-tab>: a synthetic key press through egui, for shortcut tests.
+            "chord" => {
+                let modifiers = match args.first().map(|s| s.as_str()) {
+                    Some("ctrl-tab") => Modifiers::CTRL,
+                    Some("ctrl-shift-tab") => SHIFT_CTRL,
+                    _ => return,
+                };
+                let key = |pressed| egui::Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers };
+                self.dev_input.push_back(vec![key(true)]);
+                self.dev_input.push_back(vec![key(false)]);
+                self.ctx.request_repaint();
+            }
+            // doc <detach|dock|close>: act on the first document viewer (detached windows can't get synthetic clicks).
+            "doc" => {
+                let mut ids: Vec<PaneId> = self.docs.keys().copied().collect();
+                ids.sort();
+                let action = match args.first().map(String::as_str) {
+                    Some("detach") => DocAction::Detach,
+                    Some("dock") => DocAction::Dock,
+                    Some("close") => DocAction::Close,
+                    _ => DocAction::None,
+                };
+                if let Some(&id) = ids.first() {
+                    self.doc_action(id, action);
+                }
+            }
+            "update" => self.request_update(),
             "tab" => self.new_tab(false),
             "claude_tab" => self.new_tab(true),
             "close" => self.close_pane(target),
@@ -760,9 +1074,107 @@ impl App {
                 if ui.selectable_label(self.show_overview, rt).on_hover_text("Toggle agents panel (Ctrl+Shift+O)").clicked() {
                     self.show_overview = !self.show_overview;
                 }
+                self.update_button(ui);
             });
         });
         ui.add_space(2.0);
+    }
+
+    /// Small button left of "Agents", only while an update is available / being installed.
+    fn update_button(&mut self, ui: &mut Ui) {
+        let accent = Color32::from_rgb(120, 190, 140);
+        match self.updater.status() {
+            update::Status::Available(r) => {
+                let (text, tip) = if self.update_when_idle {
+                    ("↑ Update when idle".to_string(), "Updates as soon as no Claude session is busy. Click to cancel.".to_string())
+                } else if r.restart {
+                    ("↑ Update".to_string(), format!("Scuttle {} is available. Updating restarts the sessions; Claude conversations are resumed.", r.version))
+                } else {
+                    ("↑ Update".to_string(), format!("Scuttle {} is available. Updating keeps every session running.", r.version))
+                };
+                if ui.small_button(RichText::new(text).color(accent)).on_hover_text(tip).clicked() {
+                    if self.update_when_idle {
+                        self.update_when_idle = false;
+                    } else {
+                        self.request_update();
+                    }
+                }
+            }
+            update::Status::Installing(_) | update::Status::Installed(_) => {
+                ui.label(RichText::new("Updating…").color(accent).size(12.0));
+                ui.add(egui::Spinner::new().size(12.0));
+            }
+            update::Status::Failed(_, e) => {
+                if ui.small_button(RichText::new("↑ Update failed").color(state_color(AgentState::Waiting))).on_hover_text(format!("{e}\nClick to try again.")).clicked() {
+                    self.updater.apply();
+                }
+            }
+            update::Status::UpToDate => {}
+        }
+    }
+
+    fn claude_busy(&self) -> bool {
+        let busy = |a: &Agent| matches!(a.state, AgentState::Working | AgentState::Waiting);
+        self.sessions.iter().filter(|(id, _)| self.panes.contains_key(id)).any(|(_, s)| busy(&s.main) || s.subs.iter().any(busy))
+    }
+
+    fn request_update(&mut self) {
+        let update::Status::Available(r) = self.updater.status() else { return };
+        if r.restart && self.claude_busy() {
+            self.update_prompt = true;
+        } else {
+            self.updater.apply();
+        }
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if self.update_prompt {
+            egui::Window::new("Update Scuttle").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.set_max_width(360.0);
+                ui.label("This update restarts the terminal sessions. Your tabs come back and every Claude conversation is resumed, but Claude is busy right now and its current step would be interrupted.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Update when idle").clicked() {
+                        self.update_when_idle = true;
+                        self.update_prompt = false;
+                    }
+                    if ui.button("Update now").clicked() {
+                        self.updater.apply();
+                        self.update_prompt = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.update_prompt = false;
+                    }
+                });
+            });
+        }
+        self.updater.tick();
+        if self.update_when_idle && !self.claude_busy() {
+            self.update_when_idle = false;
+            self.updater.apply();
+        }
+        match self.updater.status() {
+            update::Status::Installing(_) => ctx.request_repaint_after(Duration::from_millis(300)),
+            update::Status::Installed(r) if !self.update_relaunching => {
+                self.update_relaunching = true;
+                if r.version == "test" {
+                    update::clear_test_marker(); // a test update happens once
+                }
+                self.save_workspace();
+                if r.restart {
+                    let _ = std::fs::write(update::saved_workspace(), self.workspace_json().to_string());
+                    let _ = std::fs::write(update::resume_marker(), "");
+                }
+                match update::relaunch() {
+                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(update::resume_marker());
+                        self.error = Some(format!("Updated, but could not restart Scuttle: {e}. Close and reopen the window."));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn help_window(&mut self, ctx: &egui::Context) {
@@ -780,9 +1192,12 @@ impl App {
                     ("Ctrl+Shift+J", "Jump to the agent that needs you"),
                     ("Ctrl+Shift+Z", "Zoom the focused pane (toggle)"),
                     ("Ctrl+Shift+Q  (twice)", "Quit and end ALL sessions"),
+                    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
                     ("Ctrl+PgUp / PgDn", "Previous / next tab"),
                     ("Alt+Arrows", "Move between panes"),
                     ("Ctrl+C / Ctrl+V", "Copy selection (else interrupt) / paste"),
+                    ("Select / right-click", "Selecting copies; right-click pastes"),
+                    ("scut open FILE", "View a .md / .html file (or drop it on the window)"),
                     ("Ctrl + / −", "Zoom"),
                 ] {
                     ui.label(RichText::new(k).monospace().strong());
@@ -849,6 +1264,9 @@ impl App {
                         let mut meta = fmt_dur(agent.since.elapsed());
                         if agent.tool_count > 0 {
                             meta.push_str(&format!("  ·  {} tool call{}", agent.tool_count, if agent.tool_count == 1 { "" } else { "s" }));
+                        }
+                        if let Some(m) = &agent.model {
+                            meta.push_str(&format!("  ·  {}", model_label(m)));
                         }
                         ui.label(RichText::new(meta).weak().size(11.5));
                     });
@@ -1159,6 +1577,9 @@ impl App {
                 if agent.tool_count > 0 {
                     meta.push_str(&format!(" · {} call{}", agent.tool_count, if agent.tool_count == 1 { "" } else { "s" }));
                 }
+                if let Some(m) = &agent.model {
+                    meta.push_str(&format!(" · {}", model_label(m)));
+                }
                 ui.label(RichText::new(meta).weak().size(11.0));
                 });
             })
@@ -1269,7 +1690,10 @@ impl App {
         let w = (rect.width() - 58.0 - 12.0).max(40.0);
         let title = p.layout_no_wrap(a.kind.clone(), FontId::proportional(14.0), Color32::from_gray(235));
         p.galley(pos2(tx, rect.top() + 7.0), title, Color32::WHITE);
-        let status = format!("{} · {}", state_label(a.state), fmt_dur(a.started.elapsed()));
+        let mut status = format!("{} · {}", state_label(a.state), fmt_dur(a.started.elapsed()));
+        if let Some(m) = &a.model {
+            status.push_str(&format!(" · {}", model_label(m)));
+        }
         p.text(pos2(tx, rect.top() + 33.0), egui::Align2::LEFT_CENTER, status, FontId::proportional(12.0), col);
         let brief = if a.brief.is_empty() { "(no description)".to_string() } else { a.brief.clone() };
         let g = p.layout(brief, FontId::proportional(13.0), Color32::from_gray(205), w);
@@ -1315,6 +1739,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(batch) = self.dev_input.pop_front() {
+            raw_input.events.extend(batch);
+            ctx.request_repaint();
+        }
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_workspace();
         self.integ.cleanup();
@@ -1332,6 +1763,12 @@ impl eframe::App for App {
 
         if self.show_overview {
             self.sys.tick();
+            if self.last_model_scan.elapsed() > Duration::from_secs(3) {
+                self.last_model_scan = Instant::now();
+                for s in self.sessions.values_mut() {
+                    s.refresh_models();
+                }
+            }
         }
         let lost = self.client.as_ref().map_or(false, |c| c.is_lost());
         if lost && self.error.is_none() {
@@ -1360,6 +1797,32 @@ impl eframe::App for App {
             .map(|(i, _)| *i)
             .collect();
         for id in orphaned {
+            self.close_pane(id);
+        }
+        // Detached doc windows sleep until their file changes (checked about once a second, a single stat).
+        for (id, d) in &self.docs {
+            let mut d = d.lock().unwrap();
+            if d.detached && d.refresh() {
+                ctx.request_repaint_of(doc_viewport(*id));
+            }
+        }
+        // Markdown / HTML files dropped on the window open in a viewer.
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        for path in dropped.into_iter().filter(|p| docview::is_doc(p)) {
+            let near = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0);
+            self.open_doc(near, path);
+        }
+        // A tab left with nothing but viewers (its shells exited) goes away with them.
+        let doc_only: Vec<PaneId> = self
+            .tabs
+            .iter()
+            .flat_map(|t| {
+                let mut v = Vec::new();
+                t.root.leaves(&mut v);
+                if v.iter().all(|i| self.docs.contains_key(i)) { v } else { Vec::new() }
+            })
+            .collect();
+        for id in doc_only {
             self.close_pane(id);
         }
         if self.tabs.is_empty() && self.client.is_some() && !lost {
@@ -1422,11 +1885,11 @@ impl eframe::App for App {
         let t = ui.input(|i| i.time);
         let agent_states: HashMap<PaneId, AgentState> = self.panes.keys().filter_map(|id| self.pane_state(*id).map(|s| (*id, s))).collect();
         let frame = egui::Frame::new().fill(view::BG);
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+        let docs_out = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             if let Some(e) = &self.error {
                 ui.colored_label(Color32::LIGHT_RED, e);
             }
-            let Some(tab) = self.tabs.get_mut(self.active) else { return };
+            let Some(tab) = self.tabs.get_mut(self.active) else { return Vec::new() };
             let rect = ui.available_rect_before_wrap();
             let mut rects = Vec::new();
             match tab.zoom.filter(|z| tab.root.contains(*z)) {
@@ -1442,12 +1905,22 @@ impl eframe::App for App {
             let waiting_panes: Vec<PaneId> = rects.iter().map(|(i, _)| *i).filter(|i| self.sessions.contains_key(i) || self.panes.contains_key(i)).filter(|i| agent_states.get(i) == Some(&AgentState::Waiting)).collect();
             let mut new_focus = None;
             let mut close_feeds = Vec::new();
+            let mut doc_actions = Vec::new();
             for (id, r) in rects {
+                let focused = id == tab.focused;
+                if let Some(doc) = self.docs.get(&id) {
+                    if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| r.contains(p))) {
+                        new_focus = Some(id);
+                    }
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(("docpane", id)));
+                    child.set_clip_rect(r);
+                    doc_actions.push((id, doc.lock().unwrap().show(&mut child, id, focused)));
+                    continue;
+                }
                 let resp = ui.interact(r, egui::Id::new(("pane", id)), Sense::click_and_drag());
-                if resp.clicked() || resp.drag_started() {
+                if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
                     new_focus = Some(id);
                 }
-                let focused = id == tab.focused;
                 if let Some(feed) = self.feeds.get(&id) {
                     if Self::draw_feed(ui, r, feed, self.sessions.get(&feed.parent), focused, t) {
                         close_feeds.push(id);
@@ -1472,17 +1945,31 @@ impl eframe::App for App {
                 self.feeds.remove(&id);
                 self.pending_close.push(id);
             }
+            doc_actions
         });
+        for (id, a) in docs_out.inner {
+            self.doc_action(id, a);
+        }
         for id in std::mem::take(&mut self.pending_close) {
             self.close_pane(id);
         }
         let ctx = ui.ctx().clone();
+        self.doc_windows(&ctx);
         self.help_window(&ctx);
+        self.update_window(&ctx);
     }
 }
 
 /// Native Windows fonts when available: Segoe UI for the UI, Consolas for terminal text,
 /// Segoe UI Symbol as a glyph fallback (egui's bundled fonts lack many symbols).
+fn shared(d: Doc) -> Arc<Mutex<Doc>> {
+    Arc::new(Mutex::new(d))
+}
+
+fn doc_viewport(id: PaneId) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("doc", id))
+}
+
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let load = |fonts: &mut egui::FontDefinitions, name: &str, file: &str| -> bool {

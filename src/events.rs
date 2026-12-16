@@ -45,6 +45,14 @@ pub fn apply(sess: &mut Session, p: &Value) -> Vec<Action> {
     let agent_id = p["agent_id"].as_str().map(|s| s.to_string());
     let agent_type = p["agent_type"].as_str().unwrap_or("agent").to_string();
     let mut actions: Vec<Action> = Vec::new();
+    if let Some(tp) = p["transcript_path"].as_str().filter(|t| !t.is_empty()) {
+        sess.transcript = tp.to_string();
+    }
+    if let Some(m) = p["model"].as_str().filter(|m| !m.is_empty()) {
+        if agent_id.is_none() {
+            sess.main.model = Some(m.to_string());
+        }
+    }
 
         // The agent this event is about (main thread unless it carries an agent_id).
         // Real sessions also emit events for internal helper agents (no agent_type, never started):

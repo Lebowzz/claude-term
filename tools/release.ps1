@@ -1,11 +1,38 @@
-# Builds the release app, then the installer that embeds it, and writes dist\Scuttle-Setup.exe + its SHA-256.
+# Builds the release app, then the installer that embeds it, and writes dist\Scuttle-Setup.exe + its SHA-256
+# and dist\update.json (version + daemon protocol, read by the in-app updater).
+#
+#   tools\release.ps1             build only (any branch; use this on `sit` to test an installer)
+#   tools\release.ps1 -Publish    also tag vX.Y.Z and publish the GitHub release. Only from a clean,
+#                                 pushed master: running windows only ever update to releases tagged on master.
+param([switch]$Publish)
 $ErrorActionPreference = "Stop"
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:USERPROFILE\toolchains\winlibs\mingw64\bin;$env:PATH"
 Set-Location "$PSScriptRoot\.."
+
+$version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+$proto = (Select-String -Path src\proto.rs -Pattern 'pub const VERSION: u32 = (\d+);').Matches[0].Groups[1].Value
+$tag = "v$version"
+
+if ($Publish) {
+  $branch = git rev-parse --abbrev-ref HEAD
+  if ($branch -ne "master") { throw "publish from master only (on '$branch'): merge sit into master first" }
+  if (git status --porcelain) { throw "working tree not clean" }
+  git fetch origin master --tags
+  if ((git rev-parse HEAD) -ne (git rev-parse origin/master)) { throw "master is not pushed / up to date with origin" }
+  if (git tag -l $tag) { throw "$tag already exists: bump the version in Cargo.toml and installer\Cargo.toml" }
+}
+
 cargo build --release -j 2; if ($LASTEXITCODE) { throw "app build failed" }
 Push-Location installer; cargo build --release -j 2; $rc = $LASTEXITCODE; Pop-Location; if ($rc) { throw "installer build failed" }
 New-Item -ItemType Directory dist -Force | Out-Null
 Copy-Item installer\target\release\scuttle-setup.exe dist\Scuttle-Setup.exe -Force
 $hash = (Get-FileHash dist\Scuttle-Setup.exe -Algorithm SHA256).Hash.ToLower()
 "$hash  Scuttle-Setup.exe" | Set-Content dist\Scuttle-Setup.exe.sha256 -Encoding ascii
-"{0}  ({1:n1} MB)" -f $hash, ((Get-Item dist\Scuttle-Setup.exe).Length / 1MB)
+"{`"version`":`"$version`",`"proto`":$proto}" | Set-Content dist\update.json -Encoding ascii
+"$tag (protocol $proto): {0}  ({1:n1} MB)" -f $hash, ((Get-Item dist\Scuttle-Setup.exe).Length / 1MB)
+
+if ($Publish) {
+  git tag -a $tag -m "Scuttle $version"
+  git push origin $tag
+  gh release create $tag dist\Scuttle-Setup.exe dist\Scuttle-Setup.exe.sha256 dist\update.json --target master --title "Scuttle $version" --generate-notes
+}

@@ -6,6 +6,7 @@
 //!   scut ctl notify MESSAGE        raise a notification in the terminal's overview
 //!   scut ctl title TEXT            rename this pane
 //!   scut ctl focus                 focus this pane
+//!   scut open FILE...              view .md / .html files in a pane beside this one (detachable to a window)
 //!   scut info                      show whether we are inside scuttle
 
 use std::fs::OpenOptions;
@@ -58,11 +59,34 @@ fn main() {
             append(d.join("ctl.jsonl"), line);
             println!("ok");
         }
+        Some("open") => {
+            let files = &args[1..];
+            if files.is_empty() {
+                eprintln!("usage: scut open <file.md|file.html>...");
+                std::process::exit(2);
+            }
+            let mut paths = Vec::new();
+            for f in files {
+                let p = std::path::absolute(f).unwrap_or_else(|_| PathBuf::from(f));
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if !p.is_file() {
+                    eprintln!("scut: {f}: no such file");
+                    std::process::exit(1);
+                }
+                if !matches!(ext.as_str(), "md" | "markdown" | "mdown" | "mkd" | "html" | "htm" | "xhtml") {
+                    eprintln!("scut: {f}: only .md and .html files can be opened");
+                    std::process::exit(1);
+                }
+                paths.push(p.to_string_lossy().into_owned());
+            }
+            let line = serde_json::json!({ "pane": pane(), "cmd": "open", "args": paths }).to_string();
+            append(d.join("ctl.jsonl"), line);
+        }
         Some("info") => {
             println!("inside scuttle, pane {}", pane());
         }
         _ => {
-            eprintln!("usage: scut <hook|ctl|info>");
+            eprintln!("usage: scut <open|ctl|info|hook>");
             std::process::exit(2);
         }
     }

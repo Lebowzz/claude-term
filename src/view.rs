@@ -6,7 +6,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use alacritty_terminal::grid::Scroll;
-use egui::{Align2, Color32, FontId, Key, Modifiers, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, FontId, Key, Modifiers, PointerButton, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::terminal::Pane;
 
@@ -325,21 +325,30 @@ pub fn handle_keyboard(ui: &Ui, pane: &Pane) {
                     _ => pane.write(&[0x03]),
                 }
             }
-            egui::Event::Paste(text) => {
-                if bracketed {
-                    pane.write(b"\x1b[200~");
-                    pane.write(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
-                    pane.write(b"\x1b[201~");
-                } else {
-                    pane.write(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
-                }
-            }
+            egui::Event::Paste(text) => paste(pane, &text, bracketed),
             _ => {}
         }
     }
 }
 
-/// Mouse selection and scrolling. `resp` is the interaction response for the pane rect.
+/// Send `text` to the pane as a paste (bracketed if the program asked for it).
+fn paste(pane: &Pane, text: &str, bracketed: bool) {
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed {
+        pane.write(b"\x1b[200~");
+        pane.write(text.as_bytes());
+        pane.write(b"\x1b[201~");
+    } else {
+        pane.write(text.as_bytes());
+    }
+}
+
+/// Read text from the system clipboard (egui only lets us write it).
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.is_empty())
+}
+
+/// Mouse selection and scrolling. Finishing a selection copies it; right-click pastes. `resp` is the interaction response for the pane rect.
 pub fn handle_mouse(ui: &Ui, pane: &Pane, rect: Rect, resp: &egui::Response) {
     let (cw, ch) = cell_size(ui);
     let origin = rect.min + vec2(4.0, 2.0);
@@ -363,12 +372,12 @@ pub fn handle_mouse(ui: &Ui, pane: &Pane, rect: Rect, resp: &egui::Response) {
             let (pt, side) = point_at(p, off);
             term.selection = Some(Selection::new(SelectionType::Semantic, pt, side));
         }
-    } else if resp.drag_started() {
+    } else if resp.drag_started_by(PointerButton::Primary) {
         if let Some(p) = resp.interact_pointer_pos() {
             let (pt, side) = point_at(p, off);
             term.selection = Some(Selection::new(SelectionType::Simple, pt, side));
         }
-    } else if resp.dragged() {
+    } else if resp.dragged_by(PointerButton::Primary) {
         if let (Some(p), Some(sel)) = (resp.interact_pointer_pos(), term.selection.as_mut()) {
             let (pt, side) = point_at(p, off);
             sel.update(pt, side);
@@ -377,13 +386,104 @@ pub fn handle_mouse(ui: &Ui, pane: &Pane, rect: Rect, resp: &egui::Response) {
         term.selection = None;
     }
 
-    if resp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll.abs() > 0.5 {
-            let lines = (scroll / ch).round() as i32;
-            if lines != 0 {
-                term.scroll_display(Scroll::Delta(lines));
-            }
+    // Copy on select: when a drag ends, or a word/line is picked by double/triple click.
+    if resp.drag_stopped_by(PointerButton::Primary) || resp.double_clicked() || resp.triple_clicked() {
+        if let Some(s) = term.selection_to_string().filter(|s| !s.is_empty()) {
+            ui.ctx().copy_text(s);
         }
+    }
+
+    // Right-click pastes the clipboard (and drops the selection, like Windows Terminal).
+    if resp.secondary_clicked() {
+        let bracketed = term.mode().contains(TermMode::BRACKETED_PASTE);
+        term.selection = None;
+        drop(term);
+        if let Some(text) = clipboard_text() {
+            paste(pane, &text, bracketed);
+        }
+        return;
+    }
+
+    if !resp.hovered() {
+        return;
+    }
+    // Whole lines from the wheel; the remainder carries over so small touchpad deltas still add up.
+    let acc_id = resp.id.with("scroll_acc");
+    // Raw wheel events (egui's smoothed delta trickles in over frames). A notch is one Line unit;
+    // three terminal lines per notch, like Windows' default.
+    let rows = pane.rows as f32;
+    let delta: f32 = ui.input(|i| {
+        i.events.iter().map(|e| match e {
+            egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                egui::MouseWheelUnit::Point => delta.y / ch,
+                egui::MouseWheelUnit::Line => delta.y * 3.0,
+                egui::MouseWheelUnit::Page => delta.y * rows,
+            },
+            _ => 0.0,
+        }).sum()
+    });
+    let acc = ui.data(|d| d.get_temp::<f32>(acc_id).unwrap_or(0.0)) + delta;
+    let lines = acc.trunc() as i32;
+    ui.data_mut(|d| d.insert_temp(acc_id, acc - lines as f32));
+    if lines == 0 {
+        return;
+    }
+    let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else { return };
+    let bytes = wheel_bytes(*term.mode(), lines, point_at(pos, 0).0);
+    if bytes.is_empty() {
+        term.scroll_display(Scroll::Delta(lines));
+    } else {
+        drop(term);
+        pane.write(&bytes);
+    }
+}
+
+/// What a wheel turn of `lines` (positive = up) sends to the program, if anything.
+/// Full-screen programs like Claude Code run on the alternate screen, which has no scrollback:
+/// with mouse reporting on they get wheel events, otherwise (alternate scroll mode) arrow keys,
+/// like other terminals. Empty means: scroll our own scrollback instead.
+fn wheel_bytes(mode: TermMode, lines: i32, at: Point) -> Vec<u8> {
+    let n = lines.unsigned_abs().min(30) as usize;
+    if mode.intersects(TermMode::MOUSE_MODE) {
+        let button = if lines > 0 { 64 } else { 65 };
+        let (col, row) = (at.column.0 + 1, at.line.0.max(0) as usize + 1);
+        let one = if mode.contains(TermMode::SGR_MOUSE) {
+            format!("\x1b[<{button};{col};{row}M").into_bytes()
+        } else {
+            let enc = |v: usize| (32 + v).min(255) as u8;
+            vec![0x1b, b'[', b'M', enc(button), enc(col), enc(row)]
+        };
+        one.repeat(n)
+    } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+        let key: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+            (true, true) => b"\x1bOA",
+            (true, false) => b"\x1b[A",
+            (false, true) => b"\x1bOB",
+            (false, false) => b"\x1b[B",
+        };
+        key.repeat(n)
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_goes_where_the_program_wants_it() {
+        let at = Point::new(Line(4), Column(9));
+        // Plain shell: scroll our own scrollback.
+        assert!(wheel_bytes(TermMode::default(), 3, at).is_empty());
+        // Full-screen app without mouse reporting: arrow keys (alternate scroll).
+        let alt = TermMode::default() | TermMode::ALT_SCREEN;
+        assert_eq!(wheel_bytes(alt, 2, at), b"\x1b[A\x1b[A");
+        assert_eq!(wheel_bytes(alt | TermMode::APP_CURSOR, -1, at), b"\x1bOB");
+        // Mouse reporting: wheel events at the pointer cell (1-based), SGR or legacy encoding.
+        let sgr = alt | TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        assert_eq!(wheel_bytes(sgr, 1, at), b"\x1b[<64;10;5M");
+        assert_eq!(wheel_bytes(sgr, -2, at), b"\x1b[<65;10;5M\x1b[<65;10;5M");
+        assert_eq!(wheel_bytes(TermMode::MOUSE_DRAG, 1, at), vec![0x1b, b'[', b'M', 96, 42, 37]);
     }
 }

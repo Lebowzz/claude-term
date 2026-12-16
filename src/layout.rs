@@ -23,6 +23,18 @@ pub enum Node {
 }
 
 impl Node {
+    /// Rename every pane id (used when a layout is rebuilt with new panes).
+    pub fn map_ids(&mut self, f: &dyn Fn(PaneId) -> PaneId) {
+        match self {
+            Node::Leaf(id) => *id = f(*id),
+            Node::Split { a, b, .. } => {
+                a.map_ids(f);
+                b.map_ids(f);
+            }
+            Node::Stack(v) | Node::Row(v) => v.iter_mut().for_each(|i| *i = f(*i)),
+        }
+    }
+
     pub fn leaves(&self, out: &mut Vec<PaneId>) {
         match self {
             Node::Leaf(id) => out.push(*id),

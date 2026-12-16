@@ -46,6 +46,16 @@ The daemon listens on 127.0.0.1 only, protected by a random token in `%LOCALAPPD
 Limits: restore is a screen snapshot (no re-wrapping of old scrollback; under a full-screen app only its screen is
 restored); `scut ctl` commands issued while detached are dropped; only one window is attached at a time.
 
+## Updates
+
+Scuttle checks GitHub for a newer release at start and every 6 hours (one `curl.exe` call; nothing runs in
+between). When there is one, a small **↑ Update** button appears next to **Agents**. Clicking it installs the
+new version in place and restarts the window, which re-attaches to the running daemon: tabs, shells and Claude
+sessions keep running, even mid-task. Only if a release changes the daemon protocol do sessions restart: the
+layout is saved, every pane comes back in its directory and each Claude chat is resumed (`claude --resume`). If
+Claude is busy at that moment you are asked first (update now, when idle, or cancel).
+Only releases tagged on `master` are offered (pre-releases never are).
+
 ## Footprint
 
 Release build: ~6 MB exe; window ~95 MB RAM at idle (~110 MB after 20k lines and several panes), session daemon
@@ -56,9 +66,13 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
 ## What it does
 
 - **Terminal:** ConPTY shell panes, full VT emulation (`alacritty_terminal`), truecolor, 5k-line scrollback,
-  mouse selection (drag / double-click word / triple-click line), copy & paste, scrolled-back indicator.
+  mouse selection (drag / double-click word / triple-click line), copy on select, right-click paste, Ctrl+C / Ctrl+V, scrolled-back indicator.
   Box-drawing and block characters are drawn procedurally so lines and Claude's logo are seamless.
 - **Multiplexer:** tabs, side-by-side and stacked splits with draggable dividers, pane zoom, pane name tags.
+- **Document viewer:** `scut open notes.md` (or drop a file on the window) shows rendered markdown in a pane
+  beside your shell; `.html` files get a readable text preview plus a one-click "open in browser". The ⧉ button
+  pops a document out into its own window (⇲ Dock puts it back). Documents reload when the file changes, and
+  relative links to other `.md` / `.html` files open in place.
 - **Claude integration (automatic):** every pane gets a `claude` function that launches Claude Code with
   hooks and a short system prompt describing the terminal. Nothing is written to your Claude settings.
   - Agents panel: an animated pixel critter per session and per subagent (state: working / needs you / idle / done),
@@ -68,7 +82,7 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
   - A live feed window opens for every subagent, side by side in a strip under the parent pane.
   - "Needs you" banner + tab highlight when a permission prompt is waiting (`Ctrl+Shift+J` jumps to it).
 - **For Claude to use** (on PATH inside the terminal as `scut`):
-  `scut ctl run --name dev <cmd>` (side pane), `scut ctl split [h|v] [cmd]`, `scut ctl notify "msg"`, `scut ctl title "x"`.
+  `scut open <file.md|file.html>`, `scut ctl run --name dev <cmd>` (side pane), `scut ctl split [h|v] [cmd]`, `scut ctl notify "msg"`, `scut ctl title "x"`.
 
 ## Shortcuts
 
@@ -83,8 +97,11 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
 | Ctrl+Shift+O | Toggle agents panel |
 | Ctrl+Shift+F | Toggle automatic subagent feeds |
 | Ctrl+Shift+J | Jump to the agent that needs you |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+PgUp / PgDn | Previous / next tab |
 | Alt+Arrows | Move between panes |
+| Select with mouse / right-click | Copy (automatic) / paste |
+| Mouse wheel | Scroll back; in full-screen apps like Claude Code, scrolls the app |
 
 ## How the Claude integration works
 
@@ -99,11 +116,23 @@ sessions in `src/events.rs` (pure logic, unit-tested). Because Claude Code has n
 
 ```powershell
 cargo test                       # layout, event handling, state reconciliation
-$env:SCUTTLE_DEV = 1         # enables test automation: scut ctl send|key|dump|shot|tab|split_h|...
+$env:SCUTTLE_DEV = 1             # enables test automation: scut ctl send|key|dump|shot|modes|mouse|chord|update|tab|...
 tools\e2e.ps1                    # helpers to drive a running instance (off-screen, never steals focus)
 ```
 
 In dev mode the window opens inactive and off-screen, and `scut ctl shot <file>` writes a PNG of the app's own frame.
+To test updating, create `%LOCALAPPDATA%\scuttle\update-test` (or under `SCUTTLE_HOME`): the button shows at the
+next start. Its first line may name a local `Scuttle-Setup.exe` to install; a line `restart` forces the
+session-restart path. `SCUTTLE_INSTALL_DIR` makes the installer and updater use another folder.
+
+## Branches and releases
+
+Work happens on `sit` (system integration testing): build and test there, including installers from
+`tools\release.ps1`. When it is good, merge into `master`, bump the version in `Cargo.toml` and
+`installer\Cargo.toml`, and run `tools\release.ps1 -Publish`: it only runs on a clean, pushed `master`, tags
+`vX.Y.Z` and publishes the GitHub release with `Scuttle-Setup.exe` and `update.json` (version + daemon protocol,
+which tells running windows whether sessions can keep running). Bump `proto::VERSION` whenever the daemon
+protocol changes.
 
 ## Not built yet
 
@@ -117,7 +146,7 @@ You need Rust (the GNU toolchain) and a MinGW-w64 toolchain on `PATH` (`windres`
 ```powershell
 cargo build --release -j 2        # -> target\release\scuttle.exe and scut.exe
 .\run.ps1                         # build and run
-.\tools\release.ps1               # also builds the installer -> dist\Scuttle-Setup.exe (+ SHA-256)
+.\tools\release.ps1               # also builds the installer -> dist\Scuttle-Setup.exe (+ SHA-256, update.json)
 ```
 
 Layout: `src/` is the app (`daemon.rs` owns the shells, `client.rs`/`app.rs` are the window, `integration.rs` is the

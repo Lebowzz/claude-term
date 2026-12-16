@@ -2,6 +2,8 @@
 //!
 //!   scuttle-setup.exe              ask, install, offer to launch
 //!   scuttle-setup.exe /S           silent install (no dialogs, does not launch)
+//!   scuttle-setup.exe /S /update   in-place update from a running Scuttle: never stops the session
+//!                                  daemon or the window (files in use are renamed aside, then replaced)
 //!   scuttle-setup.exe /uninstall   remove (also what Settings > Apps runs; use /S for silent)
 //!
 //! Installs to %LOCALAPPDATA%\Programs\Scuttle, adds a Start Menu shortcut and an "Apps & features" entry.
@@ -50,6 +52,10 @@ fn run(cmd: &mut Command) -> bool {
 }
 
 fn install_dir() -> PathBuf {
+    // Tests install somewhere else (never over the user's copy).
+    if let Some(d) = std::env::var_os("SCUTTLE_INSTALL_DIR") {
+        return PathBuf::from(d);
+    }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
     base.join("Programs").join("Scuttle")
 }
@@ -155,18 +161,43 @@ fn reg_add(name: &str, kind: &str, value: &str) {
     run(Command::new("reg").args(["add", UNINSTALL_KEY, "/v", name, "/t", kind, "/d", value, "/f"]));
 }
 
-fn install(silent: bool) -> Result<PathBuf, String> {
+/// Write `bytes` to `dir/name`. When the file is in use (a running window), Windows still lets us rename
+/// it: move it aside and write the new one in its place. Leftovers are cleaned up on the next update.
+fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = dir.join(name);
+    if std::fs::write(&path, bytes).is_ok() {
+        return Ok(());
+    }
+    let aside = (0..100).map(|i| dir.join(format!("{name}.old{i}"))).find(|p| !p.exists()).ok_or("too many old copies")?;
+    std::fs::rename(&path, &aside).map_err(|e| format!("Could not move {name} aside: {e}"))?;
+    std::fs::write(&path, bytes).map_err(|e| format!("Could not write {name}: {e}"))
+}
+
+fn remove_leftovers(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().contains(".exe.old") {
+            let _ = std::fs::remove_file(e.path()); // still in use: try again next time
+        }
+    }
+}
+
+fn install(silent: bool, update: bool) -> Result<PathBuf, String> {
     let dir = install_dir();
-    stop_scuttle(&dir);
+    if update {
+        remove_leftovers(&dir);
+    } else {
+        stop_scuttle(&dir);
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).map_err(|e| format!("Could not write {name}: {e}"));
+    let write = |name: &str, bytes: &[u8]| replace_file(&dir, name, bytes);
     write("scuttle.exe", APP_EXE)?;
     write("scut.exe", HELPER_EXE)?;
     write("icon.ico", ICON_ICO)?;
     // The installer doubles as the uninstaller.
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     if me != dir.join("uninstall.exe") {
-        std::fs::copy(&me, dir.join("uninstall.exe")).map_err(|e| format!("Could not write uninstall.exe: {e}"))?;
+        let bytes = std::fs::read(&me).map_err(|e| format!("Could not read the installer: {e}"))?;
+        write("uninstall.exe", &bytes)?;
     }
     if !make_shortcut(&dir.join("scuttle.exe"), &shortcut_path()) {
         error(silent, "Scuttle was installed, but the Start Menu shortcut could not be created.");
@@ -210,6 +241,17 @@ fn uninstall(silent: bool) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let silent = args.iter().any(|a| a.eq_ignore_ascii_case("/s"));
+    let update = args.iter().any(|a| a.eq_ignore_ascii_case("/update"));
+    if update {
+        // Started by a running Scuttle's update button: no questions, sessions keep running, exit code says how it went.
+        match install(true, true) {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.iter().any(|a| a.eq_ignore_ascii_case("/uninstall")) {
         if ask(silent, "Remove Scuttle?\n\nThis closes any open Scuttle sessions.", true) {
             uninstall(silent);
@@ -227,7 +269,7 @@ fn main() {
     ) {
         return;
     }
-    match install(silent) {
+    match install(silent, false) {
         Ok(dir) => {
             if ask(silent, "Scuttle is installed.\n\nOpen it now?\n(Find it later in the Start Menu; right-click it to pin to the taskbar.)", true) && !silent {
                 let _ = Command::new(dir.join("scuttle.exe")).current_dir(std::env::var_os("USERPROFILE").unwrap_or_default()).creation_flags(DETACHED).spawn();

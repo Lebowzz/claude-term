@@ -1,15 +1,19 @@
 [package]
 name = "scuttle"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A fast, tiny Windows terminal for Claude Code: tabs, splits, persistent sessions and a live agents overview"
 repository = "https://github.com/Lebowzz/scuttle"
 
 [dependencies]
 alacritty_terminal = "0.26.0"
+# Reading the clipboard for right-click paste (egui can only write it). Already pulled in by eframe.
+arboard = { version = "3.7.0", default-features = false }
 # OpenGL (glow) instead of the default wgpu: far less RAM. No accesskit/web/wayland/x11 extras.
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 egui = "0.38.1"
+# Rendered markdown for the document viewer (`scut open`); no image loading, no syntax-highlighting extras.
+egui_commonmark = { version = "0.27.0", default-features = false, features = ["pulldown_cmark"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 portable-pty = "0.9.0"
 serde = { version = "1.0.230", features = ["derive"] }

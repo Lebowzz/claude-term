@@ -5,8 +5,10 @@ mod app;
 mod claude;
 mod client;
 mod daemon;
+mod docview;
 mod events;
 mod gitview;
+mod html2md;
 mod glyphs;
 mod integration;
 mod layout;
@@ -15,6 +17,7 @@ mod proto;
 mod snapshot;
 mod sysstats;
 mod terminal;
+mod update;
 mod view;
 
 fn main() -> eframe::Result {
@@ -29,6 +32,10 @@ fn main() -> eframe::Result {
         let bin_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
         daemon::run(bin_dir);
         return Ok(());
+    }
+    // Restarted by an update: let the previous window save and exit before we attach.
+    if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) {
+        update::wait_for_pid(pid);
     }
     if args.iter().any(|a| a == "--kill-daemon") {
         client::shutdown_daemon();
@@ -49,7 +56,7 @@ fn main() -> eframe::Result {
 }
 
 /// The critter icon (also embedded in the .exe by build.rs for the taskbar / pinned shortcut).
-fn window_icon() -> egui::IconData {
+pub(crate) fn window_icon() -> egui::IconData {
     match image::load_from_memory(include_bytes!("../assets/icon.png")) {
         Ok(img) => {
             let rgba = img.to_rgba8();
