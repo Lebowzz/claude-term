@@ -42,6 +42,9 @@ pub struct Doc {
     cache: CommonMarkCache,
     /// Previously shown files, for Back after following a link.
     history: Vec<PathBuf>,
+    /// Mermaid diagrams in the markdown: shown as code here, drawn by "open with diagrams" in the browser.
+    diagrams: usize,
+    browser_error: Option<String>,
 }
 
 impl Doc {
@@ -55,6 +58,8 @@ impl Doc {
             last_check: Instant::now(),
             cache: CommonMarkCache::default(),
             history: Vec::new(),
+            diagrams: 0,
+            browser_error: None,
         };
         d.load();
         d
@@ -71,6 +76,7 @@ impl Doc {
                 let s = String::from_utf8_lossy(&bytes).into_owned();
                 self.error = None;
                 self.text = if is_html(&self.path) { crate::html2md::convert(&s) } else { s };
+                self.diagrams = if is_html(&self.path) { 0 } else { count_mermaid(&self.text) };
             }
             Err(e) => self.error = Some(format!("{}: {e}", self.path.display())),
         }
@@ -155,6 +161,23 @@ impl Doc {
                 self.load();
             }
             ui.separator();
+            if self.diagrams > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    let n = self.diagrams;
+                    ui.label(RichText::new(format!("◈ {n} Mermaid diagram{}, shown as code here.", if n == 1 { "" } else { "s" })).small().weak());
+                    if ui
+                        .small_button("Open with diagrams drawn ↗")
+                        .on_hover_text("Opens a local web page of this document in your browser with the diagrams drawn.\nThe Mermaid library loads from the internet; your document stays on this computer.")
+                        .clicked()
+                    {
+                        self.browser_error = self.open_rendered().err().map(|e| format!("could not write the preview page: {e}"));
+                    }
+                    if let Some(e) = &self.browser_error {
+                        ui.colored_label(Color32::LIGHT_RED, RichText::new(e).small());
+                    }
+                });
+                ui.add_space(2.0);
+            }
             if let Some(e) = &self.error {
                 ui.colored_label(Color32::LIGHT_RED, e);
                 return;
@@ -167,6 +190,26 @@ impl Doc {
             self.take_local_links(ui, before);
         });
         action
+    }
+
+    /// Write this markdown as a standalone web page (diagrams drawn by Mermaid) and open it in the browser.
+    fn open_rendered(&self) -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join("scuttle-preview");
+        std::fs::create_dir_all(&dir)?;
+        let stem = self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "doc".into());
+        let stem: String = stem.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        // Same name in different folders must not collide.
+        let tag = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.path.hash(&mut h);
+            h.finish() & 0xffff_ffff
+        };
+        let file = dir.join(format!("{stem}-{tag:08x}.html"));
+        let base = self.path.parent().unwrap_or(Path::new("."));
+        std::fs::write(&file, rendered_html(&self.text, &self.title(), base))?;
+        open_external(&file);
+        Ok(())
     }
 
     /// Relative links (to other files next to this one) can't go to a browser: follow .md/.html links
@@ -195,6 +238,86 @@ impl Doc {
             }
         }
     }
+}
+
+/// Number of ```mermaid (or ~~~mermaid) code blocks.
+fn count_mermaid(md: &str) -> usize {
+    md.lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            let rest = t.strip_prefix("```").or_else(|| t.strip_prefix("~~~"));
+            rest.is_some_and(|r| r.trim_start_matches(['`', '~']).trim().eq_ignore_ascii_case("mermaid"))
+        })
+        .count()
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// `file:///` URL of a folder, for the page's <base> so relative links and images keep working.
+fn dir_url(dir: &Path) -> String {
+    let mut u = String::from("file:///");
+    for c in dir.to_string_lossy().chars() {
+        match c {
+            '\\' => u.push('/'),
+            ' ' => u.push_str("%20"),
+            '#' => u.push_str("%23"),
+            '%' => u.push_str("%25"),
+            '"' => u.push_str("%22"),
+            c => u.push(c),
+        }
+    }
+    if !u.ends_with('/') {
+        u.push('/');
+    }
+    u
+}
+
+/// A standalone page: the markdown as HTML, Mermaid code blocks drawn by mermaid.js (from a CDN; when it
+/// can't load, the diagrams stay as code with a note).
+fn rendered_html(md: &str, title: &str, base: &Path) -> String {
+    use pulldown_cmark::{Options, Parser, html};
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES;
+    let mut body = String::with_capacity(md.len() * 3 / 2);
+    html::push_html(&mut body, Parser::new_ext(md, opts));
+    format!(
+        r#"<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>{title}</title><base href="{base}">
+<style>
+body{{background:#1a1c24;color:#d6d6d6;font:15px/1.6 "Segoe UI",sans-serif;max-width:960px;margin:32px auto;padding:0 24px}}
+a{{color:#78a5f5}} h1,h2,h3{{color:#f0f0f0;line-height:1.25}} h1,h2{{border-bottom:1px solid #333;padding-bottom:.3em}}
+code{{font-family:Consolas,monospace;background:#2a2d38;padding:.1em .35em;border-radius:4px}}
+pre{{background:#0d0e12;padding:12px 14px;border-radius:6px;overflow:auto}} pre code{{background:none;padding:0}}
+pre.mermaid{{background:#22252f;text-align:center}}
+table{{border-collapse:collapse}} th,td{{border:1px solid #3a3d48;padding:6px 10px}} th{{background:#22252f}}
+blockquote{{border-left:3px solid #444;margin-left:0;padding-left:14px;color:#a0a0a0}}
+.note{{background:#3a2f1a;color:#f5c26b;padding:8px 12px;border-radius:6px}}
+</style></head><body>
+{body}
+<script type="module">
+const blocks = [...document.querySelectorAll('pre > code.language-mermaid')];
+for (const code of blocks) {{
+  const pre = document.createElement('pre');
+  pre.className = 'mermaid';
+  pre.textContent = code.textContent;
+  code.parentElement.replaceWith(pre);
+}}
+if (blocks.length) {{
+  try {{
+    const {{ default: mermaid }} = await import('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs');
+    mermaid.initialize({{ startOnLoad: false, theme: 'dark', securityLevel: 'strict' }});
+    await mermaid.run({{ querySelector: 'pre.mermaid' }});
+  }} catch (e) {{
+    document.body.insertAdjacentHTML('afterbegin', '<p class="note">The diagrams could not be drawn (the Mermaid library loads from cdn.jsdelivr.net, which needs an internet connection). They are shown as code below.</p>');
+  }}
+}}
+</script>
+</body></html>
+"#,
+        title = escape_html(title),
+        base = escape_html(&dir_url(base)),
+    )
 }
 
 /// A link that points at a local file (relative path or file:// URL), resolved against `base`.
@@ -246,6 +369,22 @@ mod tests {
         assert!(is_doc(Path::new("x/page.HTML")));
         assert!(!is_doc(Path::new("main.rs")));
         assert!(!is_doc(Path::new("Makefile")));
+    }
+
+    #[test]
+    fn counts_mermaid_blocks() {
+        let md = "# x\n```mermaid\ngraph TD; A-->B\n```\n\n```rust\nfn a(){}\n```\n~~~ Mermaid\nflowchart LR\n~~~\n";
+        assert_eq!(count_mermaid(md), 2);
+        assert_eq!(count_mermaid("no diagrams"), 0);
+    }
+
+    #[test]
+    fn rendered_page_keeps_diagram_source_and_escapes() {
+        let page = rendered_html("# T <x>\n\n```mermaid\ngraph TD; A-->B\n```\n", "a<b>.md", Path::new("C:\\My Docs\\x"));
+        assert!(page.contains("<title>a&lt;b&gt;.md</title>"));
+        assert!(page.contains(r#"<base href="file:///C:/My%20Docs/x/">"#));
+        assert!(page.contains(r#"<code class="language-mermaid">graph TD; A--&gt;B"#), "{page}");
+        assert!(page.contains("mermaid.run"));
     }
 
     #[test]

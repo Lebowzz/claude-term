@@ -14,6 +14,8 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "de
 egui = "0.38.1"
 # Rendered markdown for the document viewer (`scut open`); no image loading, no syntax-highlighting extras.
 egui_commonmark = { version = "0.27.0", default-features = false, features = ["pulldown_cmark"] }
+# Markdown -> HTML for "open with diagrams drawn" (same parser egui_commonmark uses; just its HTML writer).
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 portable-pty = "0.9.0"
 serde = { version = "1.0.230", features = ["derive"] }
