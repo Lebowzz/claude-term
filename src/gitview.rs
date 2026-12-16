@@ -22,6 +22,8 @@ pub struct Commit {
 
 #[derive(Clone, Debug, Default)]
 pub struct GitState {
+    /// The directory this state was fetched for.
+    pub dir: String,
     /// Repository root; `None` when the directory is not inside a git repository.
     pub root: Option<String>,
     pub branch: String,
@@ -130,7 +132,7 @@ pub fn fetch(dir: &str) -> GitState {
         })
         .collect();
     let rows = layout(&commits);
-    GitState { root: Some(root), branch, dirty, commits, rows }
+    GitState { dir: String::new(), root: Some(root), branch, dirty, commits, rows }
 }
 
 /// Polls git for whichever directory the UI last asked about, while the UI says the panel is visible.
@@ -153,7 +155,8 @@ impl Watcher {
                 loop {
                     let d = dir.lock().unwrap().clone();
                     if !d.is_empty() && visible.load(Ordering::Relaxed) {
-                        let st = fetch(&d);
+                        let mut st = fetch(&d);
+                        st.dir = d.clone();
                         let _ = tx.send(st);
                         ctx.request_repaint();
                     }
