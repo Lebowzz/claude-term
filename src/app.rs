@@ -59,6 +59,8 @@ pub struct App {
     last_ws_at: Instant,
     quit_armed: Option<Instant>,
     git: gitview::Watcher,
+    /// Last reported working directory of each shell (written by the shell prompt hook).
+    pane_cwd: HashMap<PaneId, String>,
     show_overview: bool,
     auto_feed: bool,
     show_help: bool,
@@ -115,6 +117,7 @@ impl App {
             last_ws_at: Instant::now(),
             quit_armed: None,
             git: gitview::Watcher::start(cc.egui_ctx.clone()),
+            pane_cwd: HashMap::new(),
             show_overview: true,
             auto_feed: true,
             show_help: false,
@@ -1044,11 +1047,16 @@ impl App {
         }
     }
 
-    /// Directory of the project the user is working in: the focused session's cwd, else any session's, else ours.
+    /// Directory of the project the user is working in: the focused pane's Claude session (its cwd), else the
+    /// shell's current directory as reported by its prompt, else the directory we were started in.
     fn project_dir(&self) -> String {
         let focused = self.tabs.get(self.active).map(|t| t.focused);
-        let from_session = focused.and_then(|f| self.sessions.get(&f)).or_else(|| self.sessions.values().next()).map(|s| s.cwd.clone()).filter(|c| !c.is_empty());
-        from_session.or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().to_string())).unwrap_or_default()
+        let non_empty = |s: &String| !s.is_empty();
+        focused
+            .and_then(|f| self.sessions.get(&f).map(|s| s.cwd.clone()).filter(non_empty))
+            .or_else(|| focused.and_then(|f| self.pane_cwd.get(&f).cloned()))
+            .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().to_string()))
+            .unwrap_or_default()
     }
 
     /// Compact vertical card used for subagents laid out in a row.
@@ -1308,6 +1316,14 @@ impl eframe::App for App {
         if self.last_ws_at.elapsed() > Duration::from_millis(400) {
             self.last_ws_at = Instant::now();
             self.save_workspace();
+            for id in self.panes.keys() {
+                if let Ok(s) = std::fs::read_to_string(self.integ.dir.join("cwd").join(format!("{id}.txt"))) {
+                    let s = s.trim().to_string();
+                    if !s.is_empty() && self.pane_cwd.get(id) != Some(&s) {
+                        self.pane_cwd.insert(*id, s);
+                    }
+                }
+            }
         }
         if self.last_detect.elapsed() > Duration::from_millis(300) {
             self.update_claude_state();

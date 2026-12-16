@@ -36,10 +36,22 @@ fn main() -> eframe::Result {
     // Test automation (CLAUDE_TERM_DEV): never steal focus or appear on screen.
     let mut vp = egui::ViewportBuilder::default()
         .with_title("claude-term")
+        .with_icon(window_icon())
         .with_inner_size([1280.0, 800.0]);
     if dev {
         vp = vp.with_active(false).with_position([-3000.0, 100.0]).with_taskbar(false);
     }
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
     eframe::run_native("claude-term", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+}
+
+/// The critter icon (also embedded in the .exe by build.rs for the taskbar / pinned shortcut).
+fn window_icon() -> egui::IconData {
+    match image::load_from_memory(include_bytes!("../assets/icon.png")) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            egui::IconData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }
+        }
+        Err(_) => egui::IconData::default(),
+    }
 }

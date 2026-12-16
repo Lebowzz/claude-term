@@ -70,6 +70,7 @@ impl Integration {
         let dir = root.join(std::process::id().to_string());
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::create_dir_all(dir.join("events"));
+        let _ = fs::create_dir_all(dir.join("cwd"));
 
         let ct = bin_dir.join("ct.exe");
         let ct_available = ct.is_file();
@@ -97,9 +98,18 @@ function claude {{
   if ($args.Count -gt 0 -and $subs -contains $args[0]) {{ & $real @args; return }}
   & $real --settings '{settings}' --append-system-prompt-file '{prompt}' @args
 }}
+# Report the working directory at every prompt, so the overview can show the git tree of wherever you are.
+if (-not $global:__ct_prompt) {{
+  $global:__ct_prompt = $function:prompt
+  function global:prompt {{
+    try {{ if ((Get-Location).Provider.Name -eq 'FileSystem') {{ [IO.File]::WriteAllText('{cwd}\' + $env:CLAUDE_TERM_PANE + '.txt', (Get-Location).ProviderPath) }} }} catch {{}}
+    if ($global:__ct_prompt) {{ & $global:__ct_prompt }} else {{ 'PS ' + (Get-Location) + '> ' }}
+  }}
+}}
 "#,
             settings = dir.join("settings.json").display(),
             prompt = dir.join("prompt.md").display(),
+            cwd = dir.join("cwd").display(),
         );
         let _ = fs::write(dir.join("init.ps1"), init);
 
