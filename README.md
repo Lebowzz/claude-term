@@ -23,9 +23,16 @@ The daemon listens on 127.0.0.1 only, protected by a random token in `%LOCALAPPD
 Limits: restore is a screen snapshot (no re-wrapping of old scrollback; under a full-screen app only its screen is
 restored); `ct ctl` commands issued while detached are dropped; only one window is attached at a time.
 
+## Footprint
+
+Release build: ~6 MB exe; window ~95 MB RAM at idle (~110 MB after 20k lines and several panes), session daemon
+~20-30 MB, ~0.2% CPU idle. It renders with OpenGL (not wgpu: that alone cost ~250 MB), with vsync off and frames paced by
+the app, and release builds use LTO + strip. Scrollback is 5k lines per pane. A slim stats strip in the agents panel
+shows live CPU (60 s graph), RAM, claude-term's own memory and free disk.
+
 ## What it does
 
-- **Terminal:** ConPTY shell panes, full VT emulation (`alacritty_terminal`), truecolor, 10k-line scrollback,
+- **Terminal:** ConPTY shell panes, full VT emulation (`alacritty_terminal`), truecolor, 5k-line scrollback,
   mouse selection (drag / double-click word / triple-click line), copy & paste, scrolled-back indicator.
   Box-drawing and block characters are drawn procedurally so lines and Claude's logo are seamless.
 - **Multiplexer:** tabs, side-by-side and stacked splits with draggable dividers, pane zoom, pane name tags.

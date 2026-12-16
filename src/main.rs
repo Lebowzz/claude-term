@@ -13,6 +13,7 @@ mod layout;
 mod mascot;
 mod proto;
 mod snapshot;
+mod sysstats;
 mod terminal;
 mod view;
 
@@ -41,7 +42,9 @@ fn main() -> eframe::Result {
     if dev {
         vp = vp.with_active(false).with_position([-3000.0, 100.0]).with_taskbar(false);
     }
-    let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    // We pace frames ourselves (request_repaint_after); vsync would make the GL swap busy-wait on some drivers.
+    let mut options = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    options.glow_options.vsync = false;
     eframe::run_native("claude-term", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }
 

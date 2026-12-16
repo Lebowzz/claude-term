@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::agents::{Agent, AgentState, Session};
 use crate::events::{trunc, Action};
 use crate::gitview;
+use crate::sysstats;
 use crate::claude::{self, ClaudeState, Detected};
 use crate::client::Client;
 use crate::integration::Integration;
@@ -59,6 +60,7 @@ pub struct App {
     last_ws_at: Instant,
     quit_armed: Option<Instant>,
     git: gitview::Watcher,
+    sys: sysstats::Sampler,
     /// Last reported working directory of each shell (written by the shell prompt hook).
     pane_cwd: HashMap<PaneId, String>,
     show_overview: bool,
@@ -93,6 +95,14 @@ fn fmt_dur(d: Duration) -> String {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
+        if std::env::var_os("CLAUDE_TERM_DEV").is_some() {
+            if let Some(gl) = &cc.gl {
+                use eframe::glow::HasContext;
+                // SAFETY: querying strings from the current GL context.
+                let info = unsafe { format!("{} | {} | {}", gl.get_parameter_string(eframe::glow::RENDERER), gl.get_parameter_string(eframe::glow::VENDOR), gl.get_parameter_string(eframe::glow::VERSION)) };
+                let _ = std::fs::write(std::env::temp_dir().join("ct-gl.txt"), info);
+            }
+        }
         let (client, integ, err) = match Client::connect(&cc.egui_ctx) {
             Ok(c) => {
                 let i = Integration::attach(c.welcome.run_dir.clone());
@@ -117,6 +127,7 @@ impl App {
             last_ws_at: Instant::now(),
             quit_armed: None,
             git: gitview::Watcher::start(cc.egui_ctx.clone()),
+            sys: sysstats::Sampler::new(),
             pane_cwd: HashMap::new(),
             show_overview: true,
             auto_feed: true,
@@ -733,7 +744,7 @@ impl App {
                     self.close_pane(id);
                 }
             }
-            if ui.small_button("＋").on_hover_text("New tab (Ctrl+Shift+T)").clicked() {
+            if ui.small_button("+").on_hover_text("New tab (Ctrl+Shift+T)").clicked() {
                 self.new_tab(false);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -947,6 +958,8 @@ impl App {
         }
         ui.separator();
 
+        self.sys_strip(ui);
+        ui.add_space(4.0);
         self.git.update();
         let dir = self.project_dir();
         self.git.set_dir(&dir);
@@ -1045,6 +1058,57 @@ impl App {
         if let Some(id) = jump {
             self.focus_pane(id);
         }
+    }
+
+    /// Slim system monitor above the Claude cards: CPU (with a 60 s graph), RAM, our own footprint, free disk.
+    fn sys_strip(&self, ui: &mut Ui) {
+        let s = &self.sys;
+        let gb = |b: u64| b as f32 / (1u64 << 30) as f32;
+        let mb = |b: u64| b as f32 / (1u64 << 20) as f32;
+        let level = |pct: f32| {
+            if pct > 85.0 { Color32::from_rgb(235, 110, 110) } else if pct > 65.0 { Color32::from_rgb(245, 175, 65) } else { Color32::from_rgb(120, 190, 140) }
+        };
+        egui::Frame::new()
+            .fill(Color32::from_rgb(24, 26, 32))
+            .corner_radius(CornerRadius::same(8))
+            .stroke(egui::Stroke::new(1.0, Color32::from_gray(44)))
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    // CPU with a sparkline
+                    ui.label(RichText::new("CPU").size(10.5).weak());
+                    ui.label(RichText::new(format!("{:>3.0}%", s.cpu)).monospace().size(12.5).strong().color(level(s.cpu)));
+                    let (rect, _) = ui.allocate_exact_size(vec2(54.0, 16.0), Sense::hover());
+                    let p = ui.painter_at(rect);
+                    p.rect_filled(rect, 3.0, Color32::from_gray(30));
+                    let n = s.cpu_hist.len();
+                    if n > 1 {
+                        let pts: Vec<egui::Pos2> = s.cpu_hist.iter().enumerate().map(|(i, v)| {
+                            pos2(rect.left() + rect.width() * i as f32 / 59.0, rect.bottom() - 1.0 - (rect.height() - 2.0) * v / 100.0)
+                        }).collect();
+                        p.add(egui::Shape::line(pts, egui::Stroke::new(1.3, level(s.cpu))));
+                    }
+                    ui.separator();
+                    // RAM with a bar
+                    let ram_pct = if s.ram_total > 0 { s.ram_used as f32 / s.ram_total as f32 * 100.0 } else { 0.0 };
+                    ui.label(RichText::new("RAM").size(10.5).weak());
+                    ui.label(RichText::new(format!("{:.1}/{:.0} GB", gb(s.ram_used), gb(s.ram_total))).monospace().size(12.0).color(level(ram_pct)));
+                    let (rect, _) = ui.allocate_exact_size(vec2(44.0, 6.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 3.0, Color32::from_gray(34));
+                    ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(rect.width() * (ram_pct / 100.0).clamp(0.0, 1.0), rect.height())), 3.0, level(ram_pct));
+                    ui.separator();
+                    // our own footprint
+                    let r = ui.label(RichText::new(format!("app {:.0} MB", mb(s.window_bytes + s.daemon_bytes))).size(12.0).color(Color32::from_gray(190)));
+                    r.on_hover_text(format!("claude-term memory: window {:.0} MB + session daemon {:.0} MB (private bytes)", mb(s.window_bytes), mb(s.daemon_bytes)));
+                    if s.disk_total > 0 {
+                        ui.separator();
+                        let free_pct = s.disk_free as f32 / s.disk_total as f32 * 100.0;
+                        ui.label(RichText::new(format!("{:.0} GB free", gb(s.disk_free))).size(12.0).color(if free_pct < 10.0 { Color32::from_rgb(235, 110, 110) } else { Color32::from_gray(150) })).on_hover_text("free space on the system drive");
+                    }
+                });
+            });
     }
 
     /// Directory of the project the user is working in: the focused pane's Claude session (its cwd), else the
@@ -1251,7 +1315,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_workspace();
         self.integ.cleanup();
         // Don't drop the panes here: closing a Windows pseudo-console can block forever while nobody
@@ -1266,6 +1330,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.shortcuts(ctx);
 
+        if self.show_overview {
+            self.sys.tick();
+        }
         let lost = self.client.as_ref().map_or(false, |c| c.is_lost());
         if lost && self.error.is_none() {
             self.error = Some("Lost the connection to the session daemon: panes are frozen. Close this window and start claude-term again.".into());

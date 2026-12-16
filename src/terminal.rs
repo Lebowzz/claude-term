@@ -71,7 +71,7 @@ impl EventListener for Listener {
 }
 
 pub fn new_term(cols: usize, rows: usize, listener: Listener) -> Term<Listener> {
-    let config = Config { scrolling_history: 10_000, ..Config::default() };
+    let config = Config { scrolling_history: 5_000, ..Config::default() };
     Term::new(config, &Size { cols, rows }, listener)
 }
 
