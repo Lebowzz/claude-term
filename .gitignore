@@ -2,3 +2,4 @@
 /installer/target
 /dist
 *.tmp
+/.claude/worktrees/
