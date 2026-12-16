@@ -1085,8 +1085,13 @@ impl App {
         let accent = Color32::from_rgb(120, 190, 140);
         match self.updater.status() {
             update::Status::Available(r) => {
+                let installed = matches!(r.source, update::Source::Installed);
                 let (text, tip) = if self.update_when_idle {
                     ("↑ Update when idle".to_string(), "Updates as soon as no Claude session is busy. Click to cancel.".to_string())
+                } else if installed && !r.restart {
+                    ("↻ Restart to update".to_string(), format!("Scuttle {} is already installed. Restart the window to use it; every session keeps running.", r.version))
+                } else if installed {
+                    ("↻ Restart to update".to_string(), format!("Scuttle {} is already installed. Restarting the window restarts the sessions; Claude conversations are resumed.", r.version))
                 } else if r.restart {
                     ("↑ Update".to_string(), format!("Scuttle {} is available. Updating restarts the sessions; Claude conversations are resumed.", r.version))
                 } else {

@@ -12,6 +12,8 @@ Set-Location "$PSScriptRoot\.."
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $proto = (Select-String -Path src\proto.rs -Pattern 'pub const VERSION: u32 = (\d+);').Matches[0].Groups[1].Value
 $tag = "v$version"
+$instVersion = (Select-String -Path installer\Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+if ($instVersion -ne $version) { throw "version mismatch: Cargo.toml $version, installer\Cargo.toml $instVersion" }
 
 if ($Publish) {
   $branch = git rev-parse --abbrev-ref HEAD

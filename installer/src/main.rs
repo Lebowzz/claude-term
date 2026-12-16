@@ -51,6 +51,16 @@ fn run(cmd: &mut Command) -> bool {
     cmd.creation_flags(NO_WINDOW).status().map(|s| s.success()).unwrap_or(false)
 }
 
+/// The app's daemon protocol version (`pub const VERSION` in src/proto.rs), read from the source it was built from.
+fn daemon_protocol() -> u32 {
+    const PROTO_RS: &str = include_str!("../../src/proto.rs");
+    PROTO_RS
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("pub const VERSION: u32 = "))
+        .and_then(|v| v.trim_end_matches(';').trim().parse().ok())
+        .unwrap_or(0)
+}
+
 fn install_dir() -> PathBuf {
     // Tests install somewhere else (never over the user's copy).
     if let Some(d) = std::env::var_os("SCUTTLE_INSTALL_DIR") {
@@ -193,6 +203,8 @@ fn install(silent: bool, update: bool) -> Result<PathBuf, String> {
     write("scuttle.exe", APP_EXE)?;
     write("scut.exe", HELPER_EXE)?;
     write("icon.ico", ICON_ICO)?;
+    // What is on disk, so a running (older) window offers "restart to update" instead of installing again.
+    write("version.json", format!("{{\"version\":\"{VERSION}\",\"proto\":{}}}", daemon_protocol()).as_bytes())?;
     // The installer doubles as the uninstaller.
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     if me != dir.join("uninstall.exe") {
@@ -221,7 +233,7 @@ fn uninstall(silent: bool) {
     stop_scuttle(&dir);
     let _ = std::fs::remove_file(shortcut_path());
     run(Command::new("reg").args(["delete", UNINSTALL_KEY, "/f"]));
-    for f in ["scuttle.exe", "scut.exe", "icon.ico"] {
+    for f in ["scuttle.exe", "scut.exe", "icon.ico", "version.json"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
     // Session state (saved layout, logs, staged copies) lives next to nothing else of value.

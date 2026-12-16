@@ -20,12 +20,16 @@ use serde_json::Value;
 
 const REPO: &str = "Lebowzz/scuttle";
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Local checks (test marker, version already installed on disk) are a file read or two.
+const LOCAL_EVERY: Duration = Duration::from_secs(30);
 const NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone)]
 pub enum Source {
     Url(String),
     File(PathBuf),
+    /// Already on disk (installed by another window or by hand): only the window needs to restart.
+    Installed,
 }
 
 #[derive(Clone)]
@@ -50,13 +54,14 @@ pub struct Updater {
     status: Arc<Mutex<Status>>,
     busy: Arc<Mutex<bool>>,
     last_check: Option<Instant>,
+    last_local: Option<Instant>,
     started: Instant,
     pub enabled: bool,
 }
 
 impl Updater {
     pub fn new(enabled: bool) -> Self {
-        Self { status: Arc::new(Mutex::new(Status::UpToDate)), busy: Arc::new(Mutex::new(false)), last_check: None, started: Instant::now(), enabled }
+        Self { status: Arc::new(Mutex::new(Status::UpToDate)), busy: Arc::new(Mutex::new(false)), last_check: None, last_local: None, started: Instant::now(), enabled }
     }
 
     pub fn status(&self) -> Status {
@@ -68,18 +73,28 @@ impl Updater {
         if !self.enabled || self.started.elapsed() < Duration::from_secs(5) {
             return;
         }
+        if !matches!(self.status(), Status::UpToDate | Status::Available(_)) || *self.busy.lock().unwrap() {
+            return;
+        }
+        if self.last_local.is_none_or(|t| t.elapsed() >= LOCAL_EVERY) {
+            self.last_local = Some(Instant::now());
+            if let Some(r) = check_local() {
+                *self.status.lock().unwrap() = Status::Available(r);
+                return;
+            }
+        }
         if self.last_check.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
             return;
         }
         self.last_check = Some(Instant::now());
-        if !matches!(self.status(), Status::UpToDate | Status::Available(_)) || *self.busy.lock().unwrap() {
-            return;
-        }
         let (status, busy) = (self.status.clone(), self.busy.clone());
         *busy.lock().unwrap() = true;
         std::thread::spawn(move || {
-            if let Some(r) = check() {
-                *status.lock().unwrap() = Status::Available(r);
+            if let Some(r) = check_github() {
+                let mut st = status.lock().unwrap();
+                if matches!(*st, Status::UpToDate) {
+                    *st = Status::Available(r);
+                }
             }
             *busy.lock().unwrap() = false;
         });
@@ -131,17 +146,32 @@ fn curl(args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-fn check() -> Option<Release> {
+/// What the installer last put on disk (`version.json` next to scuttle.exe): (version, daemon protocol).
+fn installed_version() -> Option<(String, u64)> {
+    let exe = installed_exe()?;
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(exe.with_file_name("version.json")).ok()?).ok()?;
+    Some((v["version"].as_str()?.to_string(), v["proto"].as_u64()?))
+}
+
+/// No network: the test marker, or a newer version that is already installed but not running yet.
+fn check_local() -> Option<Release> {
     if let Ok(t) = std::fs::read_to_string(test_marker()) {
         let first = t.lines().next().unwrap_or("").trim();
         let file = PathBuf::from(first);
         let source = if !first.is_empty() && file.is_file() { Source::File(file) } else { Source::Url(format!("https://github.com/{REPO}/releases/latest/download/Scuttle-Setup.exe")) };
         return Some(Release { version: "test".into(), source, restart: t.lines().any(|l| l.trim() == "restart") });
     }
+    let (version, proto) = installed_version()?;
+    newer(&version, env!("CARGO_PKG_VERSION")).then(|| Release { version, source: Source::Installed, restart: proto != crate::proto::VERSION as u64 })
+}
+
+fn check_github() -> Option<Release> {
     let body = curl(&["-H", "Accept: application/vnd.github+json", &format!("https://api.github.com/repos/{REPO}/releases/latest")])?;
     let v: Value = serde_json::from_slice(&body).ok()?;
     let tag = v["tag_name"].as_str()?.trim_start_matches('v').to_string();
-    if !newer(&tag, env!("CARGO_PKG_VERSION")) {
+    // Nothing to do if this window or what is already installed is at least that version.
+    let installed = installed_version().map(|v| v.0).unwrap_or_default();
+    if !newer(&tag, env!("CARGO_PKG_VERSION")) || !newer(&tag, &installed) {
         return None;
     }
     // Only releases cut from master count: the tag's commit must be on master (equal to or behind its tip).
@@ -175,6 +205,7 @@ fn newer(a: &str, b: &str) -> bool {
 
 fn install(r: &Release) -> Result<(), String> {
     let setup = match &r.source {
+        Source::Installed => return Ok(()),
         Source::File(p) => p.clone(),
         Source::Url(u) => {
             let dir = std::env::temp_dir().join("scuttle-update");
