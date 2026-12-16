@@ -1,0 +1,1432 @@
+//! Application state: tabs, panes, Claude sessions, shortcuts and the agents panel.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::{Color32, CornerRadius, FontId, Key, Modifiers, Rect, RichText, Sense, Ui, pos2, vec2};
+use serde_json::Value;
+
+use crate::agents::{Agent, AgentState, Session};
+use crate::events::{trunc, Action};
+use crate::gitview;
+use crate::claude::{self, ClaudeState, Detected};
+use crate::client::Client;
+use crate::integration::Integration;
+use crate::layout::{self, Dir, Node, PaneId};
+use crate::mascot::{self, state_color, state_label};
+use crate::terminal::Pane;
+use crate::view;
+
+struct Tab {
+    name: String,
+    root: Node,
+    focused: PaneId,
+    /// When set, only this pane is shown, filling the tab.
+    zoom: Option<PaneId>,
+}
+
+/// A read-only live window following one subagent.
+struct Feed {
+    parent: PaneId,
+    agent_id: String,
+    done_at: Option<Instant>,
+}
+
+struct Notice {
+    /// Needs the user: removed automatically once its pane stops waiting.
+    attention: bool,
+    at: Instant,
+    pane: PaneId,
+    text: String,
+}
+
+pub struct App {
+    ctx: egui::Context,
+    tabs: Vec<Tab>,
+    active: usize,
+    panes: HashMap<PaneId, Pane>,
+    details: HashMap<PaneId, Detected>,
+    sessions: HashMap<PaneId, Session>,
+    feeds: HashMap<PaneId, Feed>,
+    /// Last side pane (feed or `ct ctl run`) opened next to a given pane, so new ones stack.
+    side_anchor: HashMap<PaneId, PaneId>,
+    notices: VecDeque<Notice>,
+    integ: Integration,
+    client: Option<Arc<Client>>,
+    next_feed: u64,
+    last_ws: String,
+    last_ws_at: Instant,
+    quit_armed: Option<Instant>,
+    git: gitview::Watcher,
+    show_overview: bool,
+    auto_feed: bool,
+    show_help: bool,
+    last_title: String,
+    last_waiting: usize,
+    pending_close: Vec<PaneId>,
+    /// Test automation (CLAUDE_TERM_DEV=1): lets `ct ctl send|key|dump|tab|claude_tab|close` drive the UI.
+    dev: bool,
+    last_detect: Instant,
+    last_poll: Instant,
+    error: Option<String>,
+}
+
+/// Ids of subagent feed windows (not backed by a shell) live far above daemon pane ids.
+const FEED_BASE: u64 = 1 << 48;
+
+const SHIFT_CTRL: Modifiers = Modifiers { ctrl: true, shift: true, ..Modifiers::NONE };
+
+fn fmt_dur(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_fonts(&cc.egui_ctx);
+        let (client, integ, err) = match Client::connect(&cc.egui_ctx) {
+            Ok(c) => {
+                let i = Integration::attach(c.welcome.run_dir.clone());
+                (Some(c), i, None)
+            }
+            Err(e) => (None, Integration::attach(std::path::PathBuf::new()), Some(e)),
+        };
+        let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
+            tabs: Vec::new(),
+            active: 0,
+            panes: HashMap::new(),
+            details: HashMap::new(),
+            sessions: HashMap::new(),
+            feeds: HashMap::new(),
+            side_anchor: HashMap::new(),
+            notices: VecDeque::new(),
+            integ,
+            client,
+            next_feed: 0,
+            last_ws: String::new(),
+            last_ws_at: Instant::now(),
+            quit_armed: None,
+            git: gitview::Watcher::start(cc.egui_ctx.clone()),
+            show_overview: true,
+            auto_feed: true,
+            show_help: false,
+            last_title: String::new(),
+            last_waiting: 0,
+            pending_close: Vec::new(),
+            dev: std::env::var_os("CLAUDE_TERM_DEV").is_some(),
+            last_detect: Instant::now(),
+            last_poll: Instant::now(),
+            error: None,
+        };
+        if let Some(e) = &err {
+            let _ = std::fs::create_dir_all(crate::proto::base_dir());
+            let _ = std::fs::write(crate::proto::base_dir().join("client-error.log"), e);
+        }
+        app.error = err;
+        app.attach_existing();
+        app
+    }
+
+    /// Ask the daemon for a shell pane. `cmd` is a PowerShell command run after init (shell stays open after it).
+    fn spawn_pane(&mut self, cmd: Option<&str>, claude: bool, label: Option<String>) -> Option<PaneId> {
+        let client = self.client.clone()?;
+        match client.spawn(cmd, claude, label.as_deref(), 100, 30) {
+            Ok((id, h)) => {
+                let label = label.unwrap_or_else(|| if claude { "claude".into() } else { "shell".into() });
+                self.panes.insert(id, Pane::new(id, h, client, claude, label));
+                Some(id)
+            }
+            Err(e) => {
+                self.error = Some(format!("failed to spawn shell: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Forget a pane and tell the daemon to kill its shell (unless it already exited).
+    fn remove_pane(&mut self, id: PaneId) {
+        if let Some(p) = self.panes.remove(&id) {
+            if !p.has_exited() {
+                p.kill();
+            }
+        }
+    }
+
+    /// Rebuild the window from what the daemon kept alive: panes, saved layout, and agent state.
+    fn attach_existing(&mut self) {
+        let Some(client) = self.client.clone() else { return };
+        let ws = client.welcome.workspace.clone().unwrap_or(Value::Null);
+        for &id in &client.welcome.panes {
+            if let Some(h) = client.handle(id) {
+                let meta = &ws["panes"][id.to_string()];
+                let claude = meta["claude"].as_bool().unwrap_or(false);
+                let label = meta["label"].as_str().map(String::from).unwrap_or_else(|| "shell".into());
+                self.panes.insert(id, Pane::new(id, h, client.clone(), claude, label));
+            }
+        }
+        self.restore_layout(&ws);
+        // Hook events written while we were away rebuild the agent overview (without re-raising banners).
+        let (events, _) = self.integ.poll();
+        for (pane, p) in events {
+            self.handle_event(pane, &p, true);
+        }
+        let done: Vec<PaneId> = self
+            .feeds
+            .iter()
+            .filter(|(_, f)| {
+                self.sessions.get(&f.parent).and_then(|s| s.subs.iter().find(|a| a.id == f.agent_id)).map_or(false, |a| a.state == AgentState::Done)
+            })
+            .map(|(i, _)| *i)
+            .collect();
+        for i in done {
+            if let Some(f) = self.feeds.get_mut(&i) {
+                f.done_at = Some(Instant::now());
+            }
+        }
+        if self.tabs.is_empty() {
+            self.new_tab(false);
+        }
+    }
+
+    fn restore_layout(&mut self, ws: &Value) {
+        self.auto_feed = ws["auto_feed"].as_bool().unwrap_or(true);
+        self.next_feed = ws["next_feed"].as_u64().unwrap_or(0);
+        let mut feed_meta: HashMap<PaneId, (PaneId, String)> = HashMap::new();
+        for f in ws["feeds"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(parent), Some(agent)) = (f["id"].as_u64(), f["parent"].as_u64(), f["agent_id"].as_str()) {
+                if self.panes.contains_key(&parent) {
+                    feed_meta.insert(id, (parent, agent.to_string()));
+                }
+            }
+        }
+        for t in ws["tabs"].as_array().into_iter().flatten() {
+            let Ok(root) = serde_json::from_value::<Node>(t["root"].clone()) else { continue };
+            let mut leaves = Vec::new();
+            root.leaves(&mut leaves);
+            let mut root = Some(root);
+            for id in leaves {
+                // shells that exited while we were away are gone from the daemon; drop them from the layout
+                if !(self.panes.contains_key(&id) || feed_meta.contains_key(&id)) {
+                    root = root.and_then(|r| r.remove(id));
+                }
+            }
+            let Some(root) = root else { continue };
+            let mut lv = Vec::new();
+            root.leaves(&mut lv);
+            if !lv.iter().any(|i| self.panes.contains_key(i)) {
+                continue;
+            }
+            let focused = t["focused"].as_u64().filter(|f| lv.contains(f)).unwrap_or(lv[0]);
+            let zoom = t["zoom"].as_u64().filter(|z| lv.contains(z));
+            for id in &lv {
+                if let Some((parent, agent_id)) = feed_meta.get(id) {
+                    self.feeds.insert(*id, Feed { parent: *parent, agent_id: agent_id.clone(), done_at: None });
+                }
+            }
+            let name = t["name"].as_str().unwrap_or("shell").to_string();
+            self.tabs.push(Tab { name, root, focused, zoom });
+        }
+        self.active = (ws["active"].as_u64().unwrap_or(0) as usize).min(self.tabs.len().saturating_sub(1));
+        for pair in ws["anchors"].as_array().into_iter().flatten() {
+            if let (Some(k), Some(v)) = (pair[0].as_u64(), pair[1].as_u64()) {
+                if self.tab_of(k).is_some() && self.tab_of(v).is_some() {
+                    self.side_anchor.insert(k, v);
+                }
+            }
+        }
+        // Shells the saved layout does not know about (e.g. the window crashed before saving) still get a tab.
+        let mut placed = Vec::new();
+        for t in &self.tabs {
+            t.root.leaves(&mut placed);
+        }
+        let mut stray: Vec<PaneId> = self.panes.keys().copied().filter(|id| !placed.contains(id)).collect();
+        stray.sort();
+        for id in stray {
+            self.tabs.push(Tab { name: "recovered".into(), root: Node::Leaf(id), focused: id, zoom: None });
+        }
+    }
+
+    fn workspace_json(&self) -> Value {
+        let panes: serde_json::Map<String, Value> = self
+            .panes
+            .iter()
+            .map(|(id, p)| (id.to_string(), serde_json::json!({ "label": p.label, "claude": p.launched_claude })))
+            .collect();
+        serde_json::json!({
+            "tabs": self.tabs.iter().map(|t| serde_json::json!({ "name": t.name, "root": t.root, "focused": t.focused, "zoom": t.zoom })).collect::<Vec<_>>(),
+            "active": self.active,
+            "panes": panes,
+            "feeds": self.feeds.iter().map(|(id, f)| serde_json::json!({ "id": id, "parent": f.parent, "agent_id": f.agent_id })).collect::<Vec<_>>(),
+            "anchors": self.side_anchor.iter().map(|(k, v)| serde_json::json!([k, v])).collect::<Vec<_>>(),
+            "auto_feed": self.auto_feed,
+            "next_feed": self.next_feed,
+        })
+    }
+
+    /// Tell the daemon about the current layout (only when it changed), so a later window can restore it.
+    fn save_workspace(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let Some(client) = &self.client else { return };
+        let v = self.workspace_json();
+        let s = v.to_string();
+        if s != self.last_ws {
+            client.save_workspace(&v);
+            self.last_ws = s;
+        }
+    }
+
+    fn new_tab(&mut self, claude: bool) {
+        if let Some(id) = self.spawn_pane(claude.then_some("claude"), claude, None) {
+            let name = if claude { "claude".to_string() } else { format!("shell {}", self.tabs.len() + 1) };
+            self.tabs.push(Tab { name, root: Node::Leaf(id), focused: id, zoom: None });
+            self.active = self.tabs.len() - 1;
+        }
+    }
+
+    fn tab_of(&self, pane: PaneId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.root.contains(pane))
+    }
+
+    fn split_pane(&mut self, target: PaneId, dir: Dir, ratio: f32, cmd: Option<&str>, claude: bool, label: Option<String>) -> Option<PaneId> {
+        let ti = self.tab_of(target)?;
+        let id = self.spawn_pane(cmd, claude, label)?;
+        self.tabs[ti].root.split(target, id, dir, ratio);
+        Some(id)
+    }
+
+    fn split_focused(&mut self, dir: Dir, claude: bool) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let target = tab.focused;
+        if let Some(id) = self.split_pane(target, dir, 0.5, claude.then_some("claude"), claude, None) {
+            self.tabs[self.active].focused = id;
+        }
+    }
+
+    /// Open a side pane next to `parent`, stacking under the previous side pane if any.
+    fn open_side(&mut self, parent: PaneId, cmd: &str, label: Option<String>) {
+        let Some(ti) = self.tab_of(parent) else { return };
+        let anchor = self.side_anchor.get(&parent).copied().filter(|a| self.tabs[ti].root.contains(*a));
+        let Some(id) = self.spawn_pane(Some(cmd), false, label) else { return };
+        let root = &mut self.tabs[ti].root;
+        let placed = match anchor {
+            Some(a) => root.stack_push(a, id),
+            None => root.split_stack(parent, id, 0.62),
+        };
+        if placed {
+            self.side_anchor.insert(parent, id);
+        } else {
+            self.remove_pane(id);
+        }
+    }
+
+    fn close_pane(&mut self, id: PaneId) {
+        self.remove_pane(id);
+        self.details.remove(&id);
+        self.feeds.remove(&id);
+        if self.panes.contains_key(&id) || self.sessions.contains_key(&id) {
+            // (sessions are keyed by PTY pane id)
+        }
+        let session_pane = self.sessions.remove(&id).map(|_| id);
+        if let Some(p) = session_pane {
+            let orphans: Vec<PaneId> = self.feeds.iter().filter(|(_, f)| f.parent == p).map(|(i, _)| *i).collect();
+            for o in orphans {
+                self.close_pane(o);
+            }
+        }
+        let Some(ti) = self.tab_of(id) else { return };
+        let tab = self.tabs.remove(ti);
+        match tab.root.remove(id) {
+            Some(root) => {
+                let mut leaves = Vec::new();
+                root.leaves(&mut leaves);
+                let focused = if leaves.contains(&tab.focused) { tab.focused } else { leaves[0] };
+                self.tabs.insert(ti, Tab { name: tab.name, root, focused, zoom: tab.zoom.filter(|z| *z != id) });
+            }
+            None => {
+                if ti < self.active {
+                    self.active -= 1;
+                }
+            }
+        }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+    }
+
+    fn focus_pane(&mut self, id: PaneId) {
+        if let Some(ti) = self.tab_of(id) {
+            self.active = ti;
+            self.tabs[ti].focused = id;
+        }
+    }
+
+    fn cycle_focus(&mut self, delta: i32) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let mut leaves = Vec::new();
+        tab.root.leaves(&mut leaves);
+        let i = leaves.iter().position(|&l| l == tab.focused).unwrap_or(0) as i32;
+        tab.focused = leaves[(i + delta).rem_euclid(leaves.len() as i32) as usize];
+    }
+
+    /// Combined state for a PTY pane: hook data if present, otherwise screen heuristics.
+    fn pane_state(&self, id: PaneId) -> Option<AgentState> {
+        if let Some(s) = self.sessions.get(&id) {
+            if s.main.state == AgentState::Waiting || s.subs.iter().any(|a| a.state == AgentState::Waiting) {
+                return Some(AgentState::Waiting);
+            }
+            if s.main.state == AgentState::Working || s.active_subs() > 0 {
+                return Some(AgentState::Working);
+            }
+            return Some(AgentState::Idle);
+        }
+        match self.panes.get(&id)?.claude {
+            ClaudeState::None => None,
+            ClaudeState::Idle => Some(AgentState::Idle),
+            ClaudeState::Working => Some(AgentState::Working),
+            ClaudeState::Waiting => Some(AgentState::Waiting),
+        }
+    }
+
+    fn jump_attention(&mut self) {
+        let mut waiting: Vec<PaneId> =
+            self.panes.keys().copied().filter(|id| self.pane_state(*id) == Some(AgentState::Waiting)).collect();
+        waiting.sort();
+        let cur = self.tabs.get(self.active).map(|t| t.focused);
+        let next = waiting.iter().find(|&&id| Some(id) > cur).or(waiting.first()).copied();
+        if let Some(id) = next {
+            self.focus_pane(id);
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let mut act: Option<&'static str> = None;
+        ctx.input_mut(|i| {
+            let table: [(Modifiers, Key, &'static str); 17] = [
+                (SHIFT_CTRL, Key::T, "tab"),
+                (SHIFT_CTRL, Key::N, "claude_tab"),
+                (SHIFT_CTRL, Key::D, "split_h"),
+                (SHIFT_CTRL, Key::E, "split_v"),
+                (SHIFT_CTRL, Key::A, "claude_split"),
+                (SHIFT_CTRL, Key::W, "close"),
+                (SHIFT_CTRL, Key::O, "overview"),
+                (SHIFT_CTRL, Key::F, "feeds"),
+                (SHIFT_CTRL, Key::J, "attention"),
+                (SHIFT_CTRL, Key::Z, "zoom"),
+                (SHIFT_CTRL, Key::Q, "quit_all"),
+                (Modifiers::CTRL, Key::PageDown, "next_tab"),
+                (Modifiers::CTRL, Key::PageUp, "prev_tab"),
+                (Modifiers::ALT, Key::ArrowRight, "next_pane"),
+                (Modifiers::ALT, Key::ArrowDown, "next_pane"),
+                (Modifiers::ALT, Key::ArrowLeft, "prev_pane"),
+                (Modifiers::ALT, Key::ArrowUp, "prev_pane"),
+            ];
+            for (m, k, name) in table {
+                if i.consume_key(m, k) {
+                    act = Some(name);
+                    return;
+                }
+            }
+        });
+        match act {
+            Some("tab") => self.new_tab(false),
+            Some("claude_tab") => self.new_tab(true),
+            Some("split_h") => self.split_focused(Dir::Horizontal, false),
+            Some("split_v") => self.split_focused(Dir::Vertical, false),
+            Some("claude_split") => self.split_focused(Dir::Horizontal, true),
+            Some("close") => {
+                if let Some(t) = self.tabs.get(self.active) {
+                    let f = t.focused;
+                    self.close_pane(f);
+                }
+            }
+            Some("quit_all") => {
+                if self.quit_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+                    if let Some(c) = &self.client {
+                        c.shutdown_daemon();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.quit_armed = Some(Instant::now());
+                    let pane = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0);
+                    self.notices.push_back(Notice { attention: false, at: Instant::now(), pane, text: "Press Ctrl+Shift+Q again to close ALL sessions and quit. (Just closing the window keeps them running.)".into() });
+                }
+            }
+            Some("overview") => self.show_overview = !self.show_overview,
+            Some("feeds") => self.auto_feed = !self.auto_feed,
+            Some("attention") => self.jump_attention(),
+            Some("zoom") => {
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.zoom = if t.zoom.is_some() { None } else { Some(t.focused) };
+                }
+            }
+            Some("next_tab") if !self.tabs.is_empty() => self.active = (self.active + 1) % self.tabs.len(),
+            Some("prev_tab") if !self.tabs.is_empty() => {
+                self.active = (self.active + self.tabs.len() - 1) % self.tabs.len()
+            }
+            Some("next_pane") => self.cycle_focus(1),
+            Some("prev_pane") => self.cycle_focus(-1),
+            _ => {}
+        }
+    }
+
+    fn update_claude_state(&mut self) {
+        for (id, pane) in self.panes.iter_mut() {
+            let d = claude::detect(&pane.title(), &pane.visible_lines(), pane.launched_claude);
+            let new = d.state.unwrap_or(ClaudeState::None);
+            if new != pane.claude {
+                pane.claude = new;
+                pane.state_since = Instant::now();
+            }
+            if let Some(sess) = self.sessions.get_mut(id) {
+                sess.reconcile(d.state);
+            }
+            self.details.insert(*id, d);
+        }
+    }
+
+    // ───────────────────────── hook events ─────────────────────────
+
+    /// `replay`: the event is history being replayed after attaching, so rebuild state but raise no banners.
+    fn handle_event(&mut self, pane: PaneId, p: &Value, replay: bool) {
+        if !self.panes.contains_key(&pane) {
+            return;
+        }
+        let ev = p["hook_event_name"].as_str().unwrap_or("");
+        let sid = p["session_id"].as_str().unwrap_or("");
+        let cwd = p["cwd"].as_str().unwrap_or("");
+        if ev == "SessionEnd" {
+            self.sessions.remove(&pane);
+            let feeds: Vec<PaneId> = self.feeds.iter().filter(|(_, f)| f.parent == pane).map(|(i, _)| *i).collect();
+            for f in feeds {
+                self.close_pane(f);
+            }
+            return;
+        }
+        let reset = self.sessions.get(&pane).map_or(false, |s| ev == "SessionStart" && s.session_id != sid);
+        if reset {
+            self.sessions.remove(&pane);
+        }
+        let sess = self.sessions.entry(pane).or_insert_with(|| Session::new(sid, cwd));
+
+        let actions = crate::events::apply(sess, p);
+
+        for a in actions.into_iter().filter(|_| !replay) {
+            let is_attention = matches!(a, Action::Attention(_));
+            match a {
+                Action::OpenFeed(aid) => self.open_feed(pane, aid),
+                Action::FeedDone(aid) => {
+                    for f in self.feeds.values_mut().filter(|f| f.parent == pane && f.agent_id == aid) {
+                        f.done_at = Some(Instant::now());
+                    }
+                }
+                Action::Notify(t) | Action::Attention(t) => {
+                    let attention = is_attention;
+                    self.notices.push_back(Notice { attention, at: Instant::now(), pane, text: trunc(&t, 120) });
+                    while self.notices.len() > 20 {
+                        self.notices.pop_front();
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_feed(&mut self, parent: PaneId, agent_id: String) {
+        if !self.auto_feed || self.feeds.values().any(|f| f.parent == parent && f.agent_id == agent_id) {
+            return;
+        }
+        if self.feeds.values().filter(|f| f.parent == parent && f.done_at.is_none()).count() >= 5 {
+            return;
+        }
+        let Some(ti) = self.tab_of(parent) else { return };
+        let anchor = self.side_anchor.get(&parent).copied().filter(|a| self.tabs[ti].root.contains(*a));
+        let id = FEED_BASE + self.next_feed;
+        self.next_feed += 1;
+        let root = &mut self.tabs[ti].root;
+        let placed = match anchor {
+            Some(a) => root.stack_push(a, id),
+            None => root.split_row(parent, id, 0.58),
+        };
+        if placed {
+            self.feeds.insert(id, Feed { parent, agent_id, done_at: None });
+            self.side_anchor.insert(parent, id);
+        }
+    }
+
+    fn handle_ctl(&mut self, pane: PaneId, v: &Value) {
+        let cmd = v["cmd"].as_str().unwrap_or("");
+        let args: Vec<String> = v["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        let parent = if self.panes.contains_key(&pane) { pane } else { self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0) };
+        match cmd {
+            "split" => {
+                let (dir, rest) = match args.first().map(|s| s.as_str()) {
+                    Some("v") => (Dir::Vertical, &args[1..]),
+                    Some("h") => (Dir::Horizontal, &args[1..]),
+                    _ => (Dir::Horizontal, &args[..]),
+                };
+                let c = rest.join(" ");
+                self.split_pane(parent, dir, 0.5, (!c.is_empty()).then_some(c.as_str()), false, None);
+            }
+            "run" => {
+                let mut label = None;
+                let mut rest: &[String] = &args;
+                if rest.len() >= 2 && rest[0] == "--name" {
+                    label = Some(rest[1].clone());
+                    rest = &rest[2..];
+                }
+                let c = rest.join(" ");
+                if !c.is_empty() {
+                    self.open_side(parent, &c, label);
+                }
+            }
+            "notify" => {
+                self.notices.push_back(Notice { attention: false, at: Instant::now(), pane: parent, text: trunc(&args.join(" "), 160) });
+            }
+            "title" => {
+                if let Some(p) = self.panes.get_mut(&parent) {
+                    p.label = args.join(" ");
+                }
+            }
+            "focus" => self.focus_pane(parent),
+            "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" if self.dev => self.dev_cmd(parent, cmd, &args),
+            _ => {}
+        }
+    }
+
+    fn dev_cmd(&mut self, pane: PaneId, cmd: &str, args: &[String]) {
+        let target = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(pane);
+        match cmd {
+            "send" => {
+                if let Some(p) = self.panes.get(&target) {
+                    p.write(args.join(" ").replace("\\r", "\r").as_bytes());
+                }
+            }
+            "key" => {
+                if let Some(p) = self.panes.get(&target) {
+                    let b: &[u8] = match args.first().map(|s| s.as_str()) {
+                        Some("enter") => b"\r",
+                        Some("esc") => b"\x1b",
+                        Some("ctrl-c") => b"\x03",
+                        Some("tab") => b"\t",
+                        Some("up") => b"\x1b[A",
+                        Some("down") => b"\x1b[B",
+                        _ => b"",
+                    };
+                    p.write(b);
+                }
+            }
+            "dump" => {
+                if let (Some(p), Some(file)) = (self.panes.get(&target), args.first()) {
+                    let _ = std::fs::write(file, p.visible_lines().join("\n"));
+                }
+            }
+            "shot" => {
+                if let Some(path) = args.first().cloned() {
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                        let [w, h] = img.size();
+                        let _ = image::save_buffer(&path, img.as_raw(), w as u32, h as u32, image::ColorType::Rgba8);
+                    })));
+                }
+            }
+            "scroll" => {
+                if let (Some(p), Some(n)) = (self.panes.get(&target), args.first().and_then(|s| s.parse::<i32>().ok())) {
+                    p.term.lock().unwrap().scroll_display(alacritty_terminal::grid::Scroll::Delta(n));
+                }
+            }
+            "zoom" => {
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.zoom = if t.zoom.is_some() { None } else { Some(t.focused) };
+                }
+            }
+            "tab" => self.new_tab(false),
+            "claude_tab" => self.new_tab(true),
+            "close" => self.close_pane(target),
+            "split_h" => self.split_focused(Dir::Horizontal, false),
+            "split_v" => self.split_focused(Dir::Vertical, false),
+            _ => {}
+        }
+    }
+
+    // ───────────────────────── UI ─────────────────────────
+
+    fn session_title(sess: &Session) -> String {
+        let name = sess.cwd.replace('\\', "/");
+        let base = name.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+        if base.is_empty() { "Claude".to_string() } else { format!("Claude · {base}") }
+    }
+
+    /// (working, needs-you, idle) agent counts across all sessions.
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        let (mut w, mut n, mut i, mut done) = (0, 0, 0, 0);
+        let mut tally = |s: AgentState| match s {
+            AgentState::Working => w += 1,
+            AgentState::Waiting => n += 1,
+            AgentState::Idle => i += 1,
+            AgentState::Done => done += 1,
+        };
+        for id in self.panes.keys() {
+            if let Some(s) = self.sessions.get(id) {
+                tally(s.main.state);
+                for a in &s.subs {
+                    tally(a.state);
+                }
+            } else if let Some(s) = self.pane_state(*id) {
+                tally(s);
+            }
+        }
+        (w, n, i, done)
+    }
+
+    fn tab_bar(&mut self, ui: &mut Ui) {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let mut switch = None;
+            let mut close_tab = None;
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let mut leaves = Vec::new();
+                tab.root.leaves(&mut leaves);
+                let states: Vec<_> = leaves.iter().filter_map(|id| self.pane_state(*id)).collect();
+                let dot = if states.contains(&AgentState::Waiting) {
+                    Some(state_color(AgentState::Waiting))
+                } else if states.contains(&AgentState::Working) {
+                    Some(state_color(AgentState::Working))
+                } else if !states.is_empty() {
+                    Some(state_color(AgentState::Idle))
+                } else {
+                    None
+                };
+                let zoomed = if tab.zoom.is_some() { " ⤢" } else { "" };
+                let label = match dot {
+                    Some(c) => RichText::new(format!("● {}{zoomed}", tab.name)).color(c),
+                    None => RichText::new(format!("{}{zoomed}", tab.name)),
+                };
+                let r = ui.selectable_label(i == self.active, label);
+                if r.clicked() {
+                    switch = Some(i);
+                }
+                if r.middle_clicked() {
+                    close_tab = Some(i);
+                }
+                if i == self.active && self.tabs.len() > 1 {
+                    if ui.small_button("×").on_hover_text("Close tab (middle-click also works)").clicked() {
+                        close_tab = Some(i);
+                    }
+                }
+            }
+            if let Some(i) = switch {
+                self.active = i;
+            }
+            if let Some(i) = close_tab {
+                let mut ids = Vec::new();
+                self.tabs[i].root.leaves(&mut ids);
+                for id in ids {
+                    self.close_pane(id);
+                }
+            }
+            if ui.small_button("＋").on_hover_text("New tab (Ctrl+Shift+T)").clicked() {
+                self.new_tab(false);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("?").on_hover_text("Keyboard shortcuts").clicked() {
+                    self.show_help = !self.show_help;
+                }
+                let (w, n, _, _) = self.counts();
+                let label = if n > 0 { format!("Agents  ({n} need you)") } else if w > 0 { format!("Agents  ({w} working)") } else { "Agents".to_string() };
+                let mut rt = RichText::new(label);
+                if n > 0 {
+                    rt = rt.color(state_color(AgentState::Waiting));
+                }
+                if ui.selectable_label(self.show_overview, rt).on_hover_text("Toggle agents panel (Ctrl+Shift+O)").clicked() {
+                    self.show_overview = !self.show_overview;
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
+
+    fn help_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_help;
+        egui::Window::new("Keyboard shortcuts").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            egui::Grid::new("help").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                for (k, d) in [
+                    ("Ctrl+Shift+T", "New tab"),
+                    ("Ctrl+Shift+N", "New tab running Claude"),
+                    ("Ctrl+Shift+D / E", "Split side by side / stacked"),
+                    ("Ctrl+Shift+A", "Split running Claude"),
+                    ("Ctrl+Shift+W", "Close pane / feed"),
+                    ("Ctrl+Shift+O", "Toggle agents panel"),
+                    ("Ctrl+Shift+F", "Toggle automatic subagent feeds"),
+                    ("Ctrl+Shift+J", "Jump to the agent that needs you"),
+                    ("Ctrl+Shift+Z", "Zoom the focused pane (toggle)"),
+                    ("Ctrl+Shift+Q  (twice)", "Quit and end ALL sessions"),
+                    ("Ctrl+PgUp / PgDn", "Previous / next tab"),
+                    ("Alt+Arrows", "Move between panes"),
+                    ("Ctrl+C / Ctrl+V", "Copy selection (else interrupt) / paste"),
+                    ("Ctrl + / −", "Zoom"),
+                ] {
+                    ui.label(RichText::new(k).monospace().strong());
+                    ui.label(d);
+                    ui.end_row();
+                }
+            });
+            ui.separator();
+            ui.label(RichText::new(format!("Auto-feeds are {}.", if self.auto_feed { "on" } else { "off" })).weak());
+            ui.label(RichText::new("Closing this window keeps your sessions running; open claude-term again to reattach.").weak());
+        });
+        self.show_help = open;
+    }
+
+    fn state_chip(ui: &mut Ui, text: &str, color: Color32) {
+        let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(11.5), color);
+        let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(12.0, 4.0), Sense::hover());
+        ui.painter().rect_filled(rect, CornerRadius::same(8), color.gamma_multiply(0.18));
+        ui.painter().galley(rect.min + vec2(6.0, 2.0), galley, color);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn agent_card(ui: &mut Ui, t: f64, agent: &Agent, state: AgentState, status: &str, title: &str, is_main: bool, wide: f32) -> egui::Response {
+        let fill = if is_main { Color32::from_rgb(31, 34, 43) } else { Color32::from_rgb(26, 28, 35) };
+        let msize = if is_main { 60.0 } else { 46.0 };
+        let r = egui::Frame::new()
+            .fill(fill)
+            .corner_radius(CornerRadius::same(10))
+            .stroke(egui::Stroke::new(1.0, state_color(state).gamma_multiply(if state == AgentState::Done { 0.25 } else { 0.5 })))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(wide - 18.0);
+                ui.horizontal_top(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(msize + 16.0, msize + 8.0), Sense::hover());
+                    mascot::draw(&ui.painter_at(rect.expand(6.0)), rect.center() + vec2(0.0, 5.0), msize, state, t, is_main);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).strong().size(14.0));
+                            Self::state_chip(ui, status, state_color(state));
+                        });
+                        if !agent.brief.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&agent.brief).size(13.0).color(Color32::from_gray(215))).wrap());
+                        }
+                        match (state, &agent.tool) {
+                            (AgentState::Done, _) => {
+                                if let Some(m) = &agent.last_message {
+                                    ui.add(egui::Label::new(RichText::new(m).size(12.0).color(Color32::from_gray(140))).wrap());
+                                }
+                            }
+                            (_, Some(tool)) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("▶ {tool}  {}", agent.tool_detail.clone().unwrap_or_default()))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(state_color(state)),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                            _ => {}
+                        }
+                        let mut meta = fmt_dur(agent.since.elapsed());
+                        if agent.tool_count > 0 {
+                            meta.push_str(&format!("  ·  {} tool call{}", agent.tool_count, if agent.tool_count == 1 { "" } else { "s" }));
+                        }
+                        ui.label(RichText::new(meta).weak().size(11.5));
+                    });
+                });
+            });
+        r.response
+    }
+
+    fn stat(ui: &mut Ui, n: usize, label: &str, color: Color32) {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(n.to_string()).size(22.0).strong().color(if n > 0 { color } else { Color32::from_gray(90) }));
+            ui.label(RichText::new(label).size(11.5).weak());
+        });
+        ui.add_space(10.0);
+    }
+
+    fn agents_panel(&mut self, ui: &mut Ui) {
+        let t = ui.input(|i| i.time);
+        let width = ui.available_width();
+        let (working, waiting, idle, _) = self.counts();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            Self::stat(ui, working, "working", state_color(AgentState::Working));
+            Self::stat(ui, waiting, "need you", state_color(AgentState::Waiting));
+            Self::stat(ui, idle, "idle", state_color(AgentState::Idle));
+        });
+
+        // Banner for anything that needs the user.
+        let mut jump = None;
+        let attention: Vec<PaneId> = {
+            let mut v: Vec<PaneId> = self.panes.keys().copied().filter(|id| self.pane_state(*id) == Some(AgentState::Waiting)).collect();
+            v.sort();
+            v
+        };
+        for &id in &attention {
+            let what = self
+                .notices
+                .iter()
+                .rev()
+                .find(|n| n.pane == id)
+                .map(|n| n.text.clone())
+                .unwrap_or_else(|| "waiting for your input".into());
+            let r = egui::Frame::new()
+                .fill(state_color(AgentState::Waiting).gamma_multiply(0.14))
+                .stroke(egui::Stroke::new(1.0, state_color(AgentState::Waiting).gamma_multiply(0.6)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(width - 18.0);
+                    ui.label(RichText::new(format!("⚠ {what}")).color(state_color(AgentState::Waiting)).size(12.5));
+                    ui.label(RichText::new("Click to go there  ·  Ctrl+Shift+J").weak().size(11.0));
+                })
+                .response
+                .interact(Sense::click());
+            if r.clicked() {
+                jump = Some(id);
+            }
+            if r.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            ui.add_space(4.0);
+        }
+        // Plain notifications (e.g. `ct ctl notify`) that aren't already shown as a needs-you banner.
+        let mut dismiss = None;
+        for (i, n) in self.notices.iter().enumerate().rev() {
+            if n.at.elapsed() > Duration::from_secs(120) || attention.contains(&n.pane) {
+                continue;
+            }
+            let blue = Color32::from_rgb(120, 165, 245);
+            let r = egui::Frame::new()
+                .fill(blue.gamma_multiply(0.12))
+                .stroke(egui::Stroke::new(1.0, blue.gamma_multiply(0.45)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(width - 18.0);
+                    ui.label(RichText::new(format!("🔔 {}", n.text)).color(Color32::from_gray(225)).size(12.5));
+                    ui.label(RichText::new(format!("{} ago  ·  click to dismiss and go there", fmt_dur(n.at.elapsed()))).weak().size(11.0));
+                })
+                .response
+                .interact(Sense::click());
+            if r.clicked() {
+                dismiss = Some((i, n.pane));
+            }
+            if r.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            ui.add_space(4.0);
+        }
+        if let Some((i, pane)) = dismiss {
+            self.notices.remove(i);
+            jump = Some(pane);
+        }
+        while self.notices.front().map_or(false, |n| n.at.elapsed() > Duration::from_secs(120)) {
+            self.notices.pop_front();
+        }
+        let finished: usize = self.sessions.values().map(|s| s.subs.iter().filter(|a| a.state == AgentState::Done).count()).sum();
+        if finished > 0 {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{finished} finished")).weak().size(11.5));
+                if ui.small_button("clear finished").clicked() {
+                    for s in self.sessions.values_mut() {
+                        s.subs.retain(|a| a.state != AgentState::Done);
+                    }
+                }
+            });
+        }
+        ui.separator();
+
+        self.git.update();
+        let dir = self.project_dir();
+        self.git.set_dir(&dir);
+        let git_on = self.git.state.root.is_some();
+        let avail = ui.available_height();
+        let top_h = if git_on { (avail * 0.52).max(200.0).min(avail) } else { avail };
+        egui::ScrollArea::vertical().id_salt("agents").max_height(top_h).auto_shrink([false, false]).show(ui, |ui| {
+            let mut any = false;
+            for tab in &self.tabs {
+                let mut leaves = Vec::new();
+                tab.root.leaves(&mut leaves);
+                for id in leaves {
+                    let Some(pane) = self.panes.get(&id) else { continue };
+                    let Some(state) = self.pane_state(id) else { continue };
+                    any = true;
+                    let resp = if let Some(s) = self.sessions.get(&id) {
+                        let mut main = s.main.clone();
+                        if main.brief.is_empty() {
+                            main.brief = trunc(&s.cwd, 60);
+                        }
+                        let active = s.active_subs();
+                        let (mstate, status) = match (s.main.state, active) {
+                            (AgentState::Idle, n) if n > 0 => (AgentState::Idle, format!("waiting on {n} agent{}", if n == 1 { "" } else { "s" })),
+                            (st, _) => (st, state_label(st).to_string()),
+                        };
+                        let r = Self::agent_card(ui, t, &main, mstate, &status, &Self::session_title(s), true, width);
+                        if !s.subs.is_empty() {
+                            // Hierarchy, left to right: subagents sit in a row under their orchestrator.
+                            let sub_w = 178.0;
+                            let line = egui::Stroke::new(1.5, Color32::from_gray(70));
+                            let top_y = ui.cursor().top();
+                            let stem_x = r.rect.left() + 8.0 + sub_w / 2.0;
+                            ui.painter().line_segment([pos2(stem_x, r.rect.bottom()), pos2(stem_x, top_y + 8.0)], line);
+                            egui::ScrollArea::horizontal().id_salt(("subs", id)).auto_shrink([false, true]).show(ui, |ui| {
+                                ui.add_space(14.0);
+                                let mut cards: Vec<Rect> = Vec::new();
+                                ui.horizontal_top(|ui| {
+                                    ui.add_space(8.0);
+                                    for sub in &s.subs {
+                                        let card = Self::mini_card(ui, t, sub, sub.state, state_label(sub.state), &sub.kind, sub_w);
+                                        cards.push(card.rect);
+                                        let c = card.interact(Sense::click());
+                                        if c.clicked() {
+                                            jump = Some(self.feeds.iter().find(|(_, f)| f.parent == id && f.agent_id == sub.id).map(|(i, _)| *i).unwrap_or(id));
+                                        }
+                                        if c.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                                if let (Some(a), Some(b)) = (cards.first(), cards.last()) {
+                                    let y = top_y + 8.0;
+                                    ui.painter().line_segment([pos2(a.center().x, y), pos2(b.center().x, y)], line);
+                                    for c in &cards {
+                                        ui.painter().line_segment([pos2(c.center().x, y), pos2(c.center().x, c.top())], line);
+                                    }
+                                }
+                            });
+                        }
+                        r
+                    } else {
+                        // No hook data: heuristic-only card.
+                        let d = self.details.get(&id);
+                        let mut a = Agent::new("main", "orchestrator", "");
+                        a.since = pane.state_since;
+                        a.tool = d.and_then(|d| d.activity.clone());
+                        let title = format!("Claude · {}", if pane.title().is_empty() { pane.label.clone() } else { trunc(&pane.title(), 24) });
+                        Self::agent_card(ui, t, &a, state, state_label(state), &title, true, width)
+                    };
+                    let rc = resp.interact(Sense::click());
+                    if rc.clicked() {
+                        jump = Some(id);
+                    }
+                    if rc.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    ui.add_space(10.0);
+                }
+            }
+            if !any {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(90.0, 90.0), Sense::hover());
+                    mascot::draw(&ui.painter_at(rect.expand(10.0)), rect.center(), 70.0, AgentState::Idle, t, false);
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("No Claude sessions yet").strong().size(14.0));
+                    ui.label(RichText::new("Press Ctrl+Shift+N, or run `claude` in any pane.\nIt is wired up automatically.").weak().size(12.5));
+                });
+            }
+        });
+        if git_on {
+            ui.separator();
+            self.git_panel(ui);
+        }
+        if let Some(id) = jump {
+            self.focus_pane(id);
+        }
+    }
+
+    /// Directory of the project the user is working in: the focused session's cwd, else any session's, else ours.
+    fn project_dir(&self) -> String {
+        let focused = self.tabs.get(self.active).map(|t| t.focused);
+        let from_session = focused.and_then(|f| self.sessions.get(&f)).or_else(|| self.sessions.values().next()).map(|s| s.cwd.clone()).filter(|c| !c.is_empty());
+        from_session.or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().to_string())).unwrap_or_default()
+    }
+
+    /// Compact vertical card used for subagents laid out in a row.
+    fn mini_card(ui: &mut Ui, t: f64, agent: &Agent, state: AgentState, status: &str, title: &str, w: f32) -> egui::Response {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(26, 28, 35))
+            .corner_radius(CornerRadius::same(10))
+            .stroke(egui::Stroke::new(1.0, state_color(state).gamma_multiply(if state == AgentState::Done { 0.25 } else { 0.5 })))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(w - 18.0);
+                ui.set_min_height(128.0);
+                ui.vertical(|ui| {
+                ui.vertical_centered(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(56.0, 46.0), Sense::hover());
+                    mascot::draw(&ui.painter_at(rect.expand(6.0)), rect.center(), 45.0, state, t, false);
+                    ui.label(RichText::new(title).strong().size(13.0));
+                    Self::state_chip(ui, status, state_color(state));
+                });
+                ui.add_space(2.0);
+                if !agent.brief.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&agent.brief).size(12.5).color(Color32::from_gray(215))).wrap());
+                }
+                match (state, &agent.tool) {
+                    (AgentState::Done, _) => {
+                        if let Some(m) = &agent.last_message {
+                            ui.add(egui::Label::new(RichText::new(trunc(m, 80)).size(11.5).color(Color32::from_gray(140))).wrap());
+                        }
+                    }
+                    (_, Some(tool)) => {
+                        ui.add(egui::Label::new(RichText::new(format!("▶ {tool}  {}", agent.tool_detail.clone().unwrap_or_default())).monospace().size(11.5).color(state_color(state))).truncate());
+                    }
+                    _ => {}
+                }
+                let mut meta = fmt_dur(agent.since.elapsed());
+                if agent.tool_count > 0 {
+                    meta.push_str(&format!(" · {} call{}", agent.tool_count, if agent.tool_count == 1 { "" } else { "s" }));
+                }
+                ui.label(RichText::new(meta).weak().size(11.0));
+                });
+            })
+            .response
+    }
+
+    /// The lower half of the panel: branch graph of the project's git history.
+    fn git_panel(&self, ui: &mut Ui) {
+        const PALETTE: [Color32; 6] = [
+            Color32::from_rgb(120, 165, 245),
+            Color32::from_rgb(120, 190, 140),
+            Color32::from_rgb(245, 175, 65),
+            Color32::from_rgb(200, 130, 230),
+            Color32::from_rgb(90, 200, 210),
+            Color32::from_rgb(235, 110, 110),
+        ];
+        const RH: f32 = 22.0;
+        const LANE_W: f32 = 12.0;
+        let st = &self.git.state;
+        let repo = st.root.as_deref().and_then(|r| r.rsplit(['/', '\\']).next()).unwrap_or("");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("⎇").size(15.0).color(Color32::from_gray(170)));
+            ui.label(RichText::new(&st.branch).strong().size(13.5));
+            if st.dirty > 0 {
+                Self::state_chip(ui, &format!("{} uncommitted", st.dirty), state_color(AgentState::Waiting));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(repo).weak().size(12.0));
+            });
+        });
+        if st.commits.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new("No commits yet").weak());
+            return;
+        }
+        let lanes = st.rows.iter().map(|r| r.node.max(r.parents.iter().copied().max().unwrap_or(0)).max(r.pass.iter().copied().max().unwrap_or(0)) + 1).max().unwrap_or(1).min(8);
+        let gw = lanes as f32 * LANE_W + 10.0;
+        egui::ScrollArea::vertical().id_salt("git").auto_shrink([false, false]).show_rows(ui, RH, st.commits.len(), |ui, range| {
+            for i in range {
+                let (c, row) = (&st.commits[i], &st.rows[i]);
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), RH), Sense::hover());
+                let p = ui.painter_at(rect);
+                let x = |lane: usize| rect.left() + 8.0 + lane.min(7) as f32 * LANE_W;
+                let col = |lane: usize| PALETTE[lane % PALETTE.len()];
+                let (top, mid, bot) = (rect.top(), rect.center().y, rect.bottom());
+                for &l in &row.pass {
+                    p.line_segment([pos2(x(l), top), pos2(x(l), bot)], egui::Stroke::new(1.6, col(l)));
+                }
+                if row.has_top {
+                    p.line_segment([pos2(x(row.node), top), pos2(x(row.node), mid)], egui::Stroke::new(1.6, col(row.node)));
+                }
+                for &l in &row.parents {
+                    p.line_segment([pos2(x(row.node), mid), pos2(x(l), bot)], egui::Stroke::new(1.6, col(l)));
+                }
+                let is_head = c.refs.iter().any(|r| r.starts_with("HEAD"));
+                p.circle_filled(pos2(x(row.node), mid), if is_head { 5.0 } else { 3.8 }, col(row.node));
+                if is_head {
+                    p.circle_stroke(pos2(x(row.node), mid), 6.5, egui::Stroke::new(1.2, Color32::WHITE));
+                }
+
+                // right-aligned age + author, then ref chips and subject in the space left over
+                let right = p.text(pos2(rect.right() - 6.0, mid), egui::Align2::RIGHT_CENTER, format!("{} · {}", c.age, trunc(&c.author, 14)), FontId::proportional(11.0), Color32::from_gray(110));
+                let text_p = ui.painter_at(Rect::from_min_max(rect.min, pos2(right.left() - 8.0, rect.max.y)));
+                let mut cx = rect.left() + gw;
+                let hash = text_p.text(pos2(cx, mid), egui::Align2::LEFT_CENTER, &c.hash[..c.hash.len().min(7)], FontId::monospace(11.0), Color32::from_gray(105));
+                cx = hash.right() + 8.0;
+                for r in &c.refs {
+                    if r.ends_with("/HEAD") {
+                        continue;
+                    }
+                    let (name, color) = if let Some(b) = r.strip_prefix("HEAD -> ") {
+                        (b.to_string(), Color32::from_rgb(120, 190, 140))
+                    } else if let Some(tg) = r.strip_prefix("tag: ") {
+                        (format!("🏷 {tg}"), Color32::from_rgb(240, 200, 80))
+                    } else if r.contains('/') {
+                        (r.clone(), Color32::from_rgb(120, 165, 245))
+                    } else {
+                        (r.clone(), Color32::from_rgb(200, 130, 230))
+                    };
+                    let g = text_p.layout_no_wrap(name, FontId::proportional(11.0), color);
+                    let chip = Rect::from_min_size(pos2(cx, mid - 8.0), vec2(g.size().x + 10.0, 16.0));
+                    text_p.rect_filled(chip, 4.0, color.gamma_multiply(0.16));
+                    text_p.rect_stroke(chip, 4.0, egui::Stroke::new(1.0, color.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+                    text_p.galley(pos2(cx + 5.0, mid - g.size().y / 2.0), g, color);
+                    cx = chip.right() + 5.0;
+                }
+                text_p.text(pos2(cx, mid), egui::Align2::LEFT_CENTER, &c.subject, FontId::proportional(12.5), Color32::from_gray(214));
+                resp.on_hover_text(format!("{}\n{} · {}\n\n{}", c.hash, c.author, c.age, c.subject));
+            }
+        });
+    }
+
+    /// Draws a subagent feed window. Returns true if its close button was clicked.
+    fn draw_feed(ui: &mut Ui, rect: Rect, feed: &Feed, sess: Option<&Session>, focused: bool, t: f64) -> bool {
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 0.0, Color32::from_rgb(0x1a, 0x1c, 0x24));
+        let agent = sess.and_then(|s| s.subs.iter().find(|a| a.id == feed.agent_id));
+        let Some(a) = agent else {
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, "agent gone", FontId::proportional(13.0), Color32::from_gray(120));
+            return false;
+        };
+        let col = state_color(a.state);
+        let border = if focused { Color32::from_rgb(110, 130, 200) } else { col.gamma_multiply(0.4) };
+        p.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+
+        mascot::draw(&p, rect.left_top() + vec2(30.0, 34.0), 42.0, a.state, t, false);
+        let tx = rect.left() + 58.0;
+        let w = (rect.width() - 58.0 - 12.0).max(40.0);
+        let title = p.layout_no_wrap(a.kind.clone(), FontId::proportional(14.0), Color32::from_gray(235));
+        p.galley(pos2(tx, rect.top() + 7.0), title, Color32::WHITE);
+        let status = format!("{} · {}", state_label(a.state), fmt_dur(a.started.elapsed()));
+        p.text(pos2(tx, rect.top() + 33.0), egui::Align2::LEFT_CENTER, status, FontId::proportional(12.0), col);
+        let brief = if a.brief.is_empty() { "(no description)".to_string() } else { a.brief.clone() };
+        let g = p.layout(brief, FontId::proportional(13.0), Color32::from_gray(205), w);
+        let gh = g.size().y;
+        p.galley(pos2(tx, rect.top() + 46.0), g, Color32::WHITE);
+        let sep_y = rect.top() + (46.0 + gh + 8.0).max(74.0);
+        p.line_segment([pos2(rect.left() + 8.0, sep_y), pos2(rect.right() - 8.0, sep_y)], egui::Stroke::new(1.0, Color32::from_gray(48)));
+
+        // Close button.
+        let cb = Rect::from_center_size(pos2(rect.right() - 14.0, rect.top() + 14.0), vec2(20.0, 20.0));
+        let cr = ui.interact(cb, egui::Id::new(("feedclose", feed.agent_id.clone(), feed.parent)), Sense::click());
+        let cc = if cr.hovered() { Color32::WHITE } else { Color32::from_gray(120) };
+        p.text(cb.center(), egui::Align2::CENTER_CENTER, "✕", FontId::proportional(12.0), cc);
+
+        // Log: oldest at the top, newest at the bottom; drop the oldest lines if they don't fit.
+        let font = FontId::monospace(12.5);
+        let avail = rect.bottom() - 8.0 - (sep_y + 8.0);
+        let mut galleys = Vec::new();
+        let mut used = 0.0;
+        for line in a.log.iter().rev() {
+            let lc = if line.starts_with('✔') {
+                Color32::from_rgb(120, 190, 140)
+            } else if line.starts_with('⚠') {
+                state_color(AgentState::Waiting)
+            } else {
+                Color32::from_gray(190)
+            };
+            let g = p.layout(line.clone(), font.clone(), lc, rect.width() - 20.0);
+            if used + g.size().y > avail && !galleys.is_empty() {
+                break;
+            }
+            used += g.size().y + 3.0;
+            galleys.push((g, lc));
+        }
+        let mut y = sep_y + 8.0;
+        for (g, lc) in galleys.into_iter().rev() {
+            let h = g.size().y;
+            p.galley(pos2(rect.left() + 10.0, y), g, lc);
+            y += h + 3.0;
+        }
+        cr.clicked()
+    }
+}
+
+impl eframe::App for App {
+    fn on_exit(&mut self) {
+        self.save_workspace();
+        self.integ.cleanup();
+        // Don't drop the panes here: closing a Windows pseudo-console can block forever while nobody
+        // drains its output. The OS tears the shells down with the process. A watchdog guarantees
+        // we never hang on close.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            std::process::exit(0);
+        });
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.shortcuts(ctx);
+
+        let lost = self.client.as_ref().map_or(false, |c| c.is_lost());
+        if lost && self.error.is_none() {
+            self.error = Some("Lost the connection to the session daemon: panes are frozen. Close this window and start claude-term again.".into());
+        }
+        // Reap panes whose process exited.
+        let dead: Vec<PaneId> = if lost { Vec::new() } else { self.panes.iter().filter(|(_, p)| p.has_exited()).map(|(id, _)| *id).collect() };
+        for id in dead {
+            self.close_pane(id);
+        }
+        // Auto-close finished subagent feeds after a while.
+        let stale: Vec<PaneId> = self
+            .feeds
+            .iter()
+            .filter(|(_, f)| f.done_at.map_or(false, |d| d.elapsed() > Duration::from_secs(45)))
+            .map(|(i, _)| *i)
+            .collect();
+        for id in stale {
+            self.close_pane(id);
+        }
+        // Feeds whose agent has vanished from the session have nothing left to show.
+        let orphaned: Vec<PaneId> = self
+            .feeds
+            .iter()
+            .filter(|(_, f)| !self.sessions.get(&f.parent).map_or(false, |s| s.subs.iter().any(|a| a.id == f.agent_id)))
+            .map(|(i, _)| *i)
+            .collect();
+        for id in orphaned {
+            self.close_pane(id);
+        }
+        if self.tabs.is_empty() && self.client.is_some() && !lost {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // Attention notices vanish once their agent stops waiting (approved, rejected, answered…).
+        let waiting: Vec<PaneId> = self.panes.keys().copied().filter(|id| self.pane_state(*id) == Some(AgentState::Waiting)).collect();
+        self.notices.retain(|n| !n.attention || waiting.contains(&n.pane));
+
+        if self.last_poll.elapsed() > Duration::from_millis(80) {
+            self.last_poll = Instant::now();
+            let (events, ctl) = self.integ.poll();
+            for (pane, p) in events {
+                self.handle_event(pane, &p, false);
+            }
+            for (pane, v) in ctl {
+                self.handle_ctl(pane, &v);
+            }
+        }
+        if self.last_ws_at.elapsed() > Duration::from_millis(400) {
+            self.last_ws_at = Instant::now();
+            self.save_workspace();
+        }
+        if self.last_detect.elapsed() > Duration::from_millis(300) {
+            self.update_claude_state();
+            self.last_detect = Instant::now();
+        }
+        // Window title mirrors agent state, so the taskbar tells you what is going on.
+        let (w, n, _, _) = self.counts();
+        let title = if n > 0 { format!("⚠ {n} need you · claude-term") } else if w > 0 { format!("● {w} working · claude-term") } else { "claude-term".to_string() };
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+        if n > self.last_waiting && !ctx.input(|i| i.focused) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+        self.last_waiting = n;
+
+        let animating = (self.show_overview && !self.sessions.is_empty()) || !self.feeds.is_empty() || self.panes.values().any(|p| p.claude != ClaudeState::None);
+        ctx.request_repaint_after(Duration::from_millis(if animating { 33 } else { 150 }));
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
+        self.git.visible.store(self.show_overview, std::sync::atomic::Ordering::Relaxed);
+        if self.show_overview {
+            egui::Panel::right("agents").default_size(540.0).min_size(300.0).resizable(true).show(ui, |ui| self.agents_panel(ui));
+        }
+
+        let t = ui.input(|i| i.time);
+        let agent_states: HashMap<PaneId, AgentState> = self.panes.keys().filter_map(|id| self.pane_state(*id).map(|s| (*id, s))).collect();
+        let frame = egui::Frame::new().fill(view::BG);
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            if let Some(e) = &self.error {
+                ui.colored_label(Color32::LIGHT_RED, e);
+            }
+            let Some(tab) = self.tabs.get_mut(self.active) else { return };
+            let rect = ui.available_rect_before_wrap();
+            let mut rects = Vec::new();
+            match tab.zoom.filter(|z| tab.root.contains(*z)) {
+                Some(z) => rects.push((z, rect)),
+                None => {
+                    tab.zoom = None;
+                    layout::layout(ui, &mut tab.root, rect, 1, &mut rects);
+                }
+            }
+            let (cw, ch) = view::cell_size(ui);
+
+            let multi = rects.len() > 1;
+            let waiting_panes: Vec<PaneId> = rects.iter().map(|(i, _)| *i).filter(|i| self.sessions.contains_key(i) || self.panes.contains_key(i)).filter(|i| agent_states.get(i) == Some(&AgentState::Waiting)).collect();
+            let mut new_focus = None;
+            let mut close_feeds = Vec::new();
+            for (id, r) in rects {
+                let resp = ui.interact(r, egui::Id::new(("pane", id)), Sense::click_and_drag());
+                if resp.clicked() || resp.drag_started() {
+                    new_focus = Some(id);
+                }
+                let focused = id == tab.focused;
+                if let Some(feed) = self.feeds.get(&id) {
+                    if Self::draw_feed(ui, r, feed, self.sessions.get(&feed.parent), focused, t) {
+                        close_feeds.push(id);
+                    }
+                    continue;
+                }
+                let Some(pane) = self.panes.get_mut(&id) else { continue };
+                let cols = ((r.width() - 8.0) / cw).floor() as usize;
+                let rows = ((r.height() - 4.0) / ch).floor() as usize;
+                pane.resize(cols, rows);
+                view::paint(ui, pane, r, focused, multi, waiting_panes.contains(&id));
+                view::handle_mouse(ui, pane, r, &resp);
+                if focused {
+                    ui.memory_mut(|m| m.request_focus(egui::Id::new(("pane", id))));
+                    view::handle_keyboard(ui, pane);
+                }
+            }
+            if let Some(id) = new_focus {
+                tab.focused = id;
+            }
+            for id in close_feeds {
+                self.feeds.remove(&id);
+                self.pending_close.push(id);
+            }
+        });
+        for id in std::mem::take(&mut self.pending_close) {
+            self.close_pane(id);
+        }
+        let ctx = ui.ctx().clone();
+        self.help_window(&ctx);
+    }
+}
+
+/// Native Windows fonts when available: Segoe UI for the UI, Consolas for terminal text,
+/// Segoe UI Symbol as a glyph fallback (egui's bundled fonts lack many symbols).
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let load = |fonts: &mut egui::FontDefinitions, name: &str, file: &str| -> bool {
+        match std::fs::read(format!("C:/Windows/Fonts/{file}")) {
+            Ok(bytes) => {
+                fonts.font_data.insert(name.to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    let ui_font = load(&mut fonts, "segoeui", "segoeui.ttf");
+    let mono = load(&mut fonts, "consolas", "consola.ttf");
+    let sym = load(&mut fonts, "segoesym", "seguisym.ttf");
+    let prop = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+    if ui_font {
+        prop.insert(0, "segoeui".into());
+    }
+    if sym {
+        prop.push("segoesym".into());
+    }
+    let monof = fonts.families.entry(egui::FontFamily::Monospace).or_default();
+    if mono {
+        monof.insert(0, "consolas".into());
+    }
+    if sym {
+        monof.push("segoesym".into());
+    }
+    ctx.set_fonts(fonts);
+}
