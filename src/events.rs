@@ -42,6 +42,12 @@ pub enum Action {
 
 /// The .md / .html file a successful Write / Edit / MultiEdit produced, from a PostToolUse payload.
 /// Relative paths are resolved against the payload's (else the session's) working directory.
+/// Claude's own notes (auto-memory and transcripts under `~/.claude/projects`) are not documents for the user.
+fn is_claude_bookkeeping(path: &std::path::Path) -> bool {
+    let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    parts.windows(2).any(|w| w[0] == ".claude" && w[1] == "projects")
+}
+
 pub fn written_doc(p: &Value, session_cwd: &str) -> Option<std::path::PathBuf> {
     if p["hook_event_name"].as_str() != Some("PostToolUse") || !matches!(p["tool_name"].as_str(), Some("Write" | "Edit" | "MultiEdit")) {
         return None;
@@ -57,7 +63,7 @@ pub fn written_doc(p: &Value, session_cwd: &str) -> Option<std::path::PathBuf> {
     let raw = p["tool_input"]["file_path"].as_str().or(r["filePath"].as_str()).filter(|f| !f.trim().is_empty())?;
     let raw = if cfg!(windows) { raw.trim().replace('/', "\\") } else { raw.trim().to_string() };
     let mut path = std::path::PathBuf::from(raw);
-    if !crate::docview::is_doc(&path) {
+    if !crate::docview::is_doc(&path) || is_claude_bookkeeping(&path) {
         return None;
     }
     if path.is_relative() {
@@ -387,8 +393,19 @@ mod tests {
         apply(&mut s, &wrote("Write", "C:\\proj\\f1.md", json!({"tool_response": {"success": false}})));
         apply(&mut s, &wrote("Edit", "C:\\proj\\f2.md", json!({"tool_response": {"error": "String to replace not found"}})));
         apply(&mut s, &wrote("Edit", "C:\\proj\\f3.md", json!({"tool_response": "Error: file has not been read yet"})));
+        // Claude's auto-memory is bookkeeping, not a document (but a repo's .claude docs are fine).
+        apply(&mut s, &wrote("Edit", "C:\\Users\\me\\.claude\\projects\\C--proj\\memory\\MEMORY.md", json!({})));
         assert_eq!(doc_names(&s), ["notes.markdown", "page.HTML", "report.md"]);
         assert_eq!(s.docs_unseen(), 3);
+    }
+
+    #[test]
+    fn only_claudes_own_memory_is_left_out() {
+        let p = std::path::Path::new;
+        assert!(is_claude_bookkeeping(p("C:\\Users\\me\\.claude\\projects\\x\\memory\\notes.md")));
+        assert!(!is_claude_bookkeeping(p("C:\\Users\\me\\.claude\\plans\\plan.md")));
+        assert!(!is_claude_bookkeeping(p("C:\\proj\\.claude\\agents\\reviewer.md")));
+        assert!(!is_claude_bookkeeping(p("C:\\proj\\projects\\readme.md")));
     }
 
     #[test]
