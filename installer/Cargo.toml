@@ -3,6 +3,7 @@ name = "scuttle-setup"
 version = "0.2.0"
 edition = "2024"
 description = "Installer for Scuttle (per-user, no admin rights)"
+license-file = "../LICENSE"
 
 # Standalone: not part of the main crate's build.
 [workspace]
