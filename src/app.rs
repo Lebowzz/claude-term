@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::agents::{doc_key, Agent, AgentState, Session, model_label};
 use crate::events::{trunc, Action};
 use crate::gitview;
+use crate::sidebar::Sections;
 use crate::sysstats;
 use crate::claude::{self, ClaudeState, Detected};
 use crate::docview::{self, Doc, DocAction};
@@ -101,6 +102,10 @@ pub struct App {
     /// Last reported working directory of each shell (written by the shell prompt hook).
     pane_cwd: HashMap<PaneId, String>,
     show_overview: bool,
+    /// Which parts of the agents panel are shown (a saved preference).
+    sections: Sections,
+    /// Repository root for the notes while the git section (and its watcher) is off: (directory, root).
+    notes_root: (String, String),
     auto_feed: bool,
     /// Share of the agents panel (above the notes) given to the agent cards; the git graph gets the rest.
     /// Dragged with the handle between them, saved with the workspace.
@@ -205,6 +210,8 @@ impl App {
             sys: sysstats::Sampler::new(),
             pane_cwd: HashMap::new(),
             show_overview: true,
+            sections: Sections::load(),
+            notes_root: (String::new(), String::new()),
             auto_feed: true,
             git_split: 0.52,
             show_help: false,
@@ -1342,9 +1349,12 @@ impl App {
                 if n > 0 {
                     rt = rt.color(state_color(AgentState::Waiting));
                 }
-                if ui.selectable_label(self.show_overview, rt).on_hover_text("Toggle agents panel (Ctrl+Shift+O)").clicked() {
+                self.sections.button(ui);
+                let r = ui.selectable_label(self.show_overview, rt).on_hover_text("Toggle agents panel (Ctrl+Shift+O)\nRight-click or ⋯: choose what it shows");
+                if r.clicked() {
                     self.show_overview = !self.show_overview;
                 }
+                self.sections.context_menu(&r);
                 self.update_button(ui);
             });
         });
@@ -1464,6 +1474,7 @@ impl App {
                     ("Ctrl+Shift+A", "Split running Claude"),
                     ("Ctrl+Shift+W", "Close pane / feed"),
                     ("Ctrl+Shift+O", "Toggle agents panel"),
+                    ("⋯ / right-click the panel", "Show or hide its parts (counts, stats, agents, git, notes)"),
                     ("Ctrl+Shift+F", "Toggle automatic subagent feeds"),
                     ("Ctrl+Shift+J", "Jump to the agent that needs you"),
                     ("Ctrl+Shift+Z", "Zoom the focused pane (toggle)"),
@@ -1563,13 +1574,25 @@ impl App {
     fn agents_panel(&mut self, ui: &mut Ui) {
         let t = ui.input(|i| i.time);
         let width = ui.available_width();
-        let (working, waiting, idle, _) = self.counts();
+        let sec = self.sections;
+        // Keep the panel's width when what is left in it is narrow (e.g. everything hidden).
+        ui.set_min_width(ui.available_width());
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            Self::stat(ui, working, "working", state_color(AgentState::Working));
-            Self::stat(ui, waiting, "need you", state_color(AgentState::Waiting));
-            Self::stat(ui, idle, "idle", state_color(AgentState::Idle));
-        });
+        if sec.counters {
+            let (working, waiting, idle, _) = self.counts();
+            ui.horizontal(|ui| {
+                Self::stat(ui, working, "working", state_color(AgentState::Working));
+                Self::stat(ui, waiting, "need you", state_color(AgentState::Waiting));
+                Self::stat(ui, idle, "idle", state_color(AgentState::Idle));
+            });
+        }
+        if sec.none() {
+            ui.label(RichText::new("Everything in this panel is hidden.").weak().size(12.5));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Bring parts back:").weak().size(12.0));
+                self.sections.button(ui);
+            });
+        }
 
         // Banner for anything that needs the user.
         let mut jump = None;
@@ -1640,7 +1663,7 @@ impl App {
         while self.notices.front().map_or(false, |n| n.at.elapsed() > Duration::from_secs(120)) {
             self.notices.pop_front();
         }
-        let finished: usize = self.sessions.values().map(|s| s.subs.iter().filter(|a| a.state == AgentState::Done).count()).sum();
+        let finished: usize = if sec.agents { self.sessions.values().map(|s| s.subs.iter().filter(|a| a.state == AgentState::Done).count()).sum() } else { 0 };
         if finished > 0 {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{finished} finished")).weak().size(11.5));
@@ -1651,26 +1674,86 @@ impl App {
                 }
             });
         }
-        ui.separator();
-
-        self.sys_strip(ui);
-        ui.add_space(4.0);
-        self.git.update();
-        let dir = self.project_dir();
-        self.git.set_dir(&dir);
-        // Notes follow the repository root (else the directory), once git has answered for this directory.
-        if self.git.state.dir == dir {
-            self.notes.set_project(self.git.state.root.as_deref().unwrap_or(&dir));
+        if sec.counters || finished > 0 || !self.notices.is_empty() {
+            ui.separator();
         }
-        // Along the bottom; never more than leaves the agents and the git graph a usable share of the panel.
-        let max_notes = (ui.available_height() - 240.0).min(ui.available_height() * 0.5);
-        self.notes.show(ui, max_notes);
-        let git_on = self.git.state.root.is_some();
-        let avail = ui.available_height();
-        // The agent cards get `git_split` of the height, but each side keeps a usable minimum.
-        let top_h = if git_on { (avail * self.git_split).clamp(80.0_f32.min(avail), (avail - 120.0).max(80.0).min(avail)) } else { avail };
+
+        if sec.stats {
+            self.sys_strip(ui);
+            ui.add_space(4.0);
+        }
+        // Git and notes need the project directory; with both hidden nothing asks for it.
+        let dir = if sec.git || sec.notes { self.project_dir() } else { String::new() };
+        if sec.git {
+            self.git.update();
+            self.git.set_dir(&dir);
+        }
+        if sec.notes {
+            // Notes follow the repository root (else the directory), once git has answered for this directory.
+            // Without the git section its watcher is off: look for the root ourselves, only when the directory changes.
+            if sec.git {
+                if self.git.state.dir == dir {
+                    self.notes.set_project(self.git.state.root.as_deref().unwrap_or(&dir));
+                }
+            } else {
+                if self.notes_root.0 != dir {
+                    self.notes_root = (dir.clone(), gitview::repo_root(&dir).unwrap_or_else(|| dir.clone()));
+                }
+                self.notes.set_project(&self.notes_root.1);
+            }
+            // Along the bottom; never more than leaves the agents and the git graph a usable share of the panel.
+            // Alone, the notes take the whole panel.
+            let fill = !sec.agents && !sec.git;
+            let max_notes = if fill { ui.available_height() } else { (ui.available_height() - 240.0).min(ui.available_height() * 0.5) };
+            self.notes.show(ui, max_notes, fill);
+        }
+        if !sec.agents && self.doc_picker.as_ref().is_some_and(|p| p.on_card) {
+            self.doc_picker = None; // its chip went away with the cards
+        }
+        let git_on = sec.git && self.git.state.root.is_some();
         let mut chip_click = None;
         let mut card_chip = None;
+        if sec.agents {
+            let avail = ui.available_height();
+            // The agent cards get `git_split` of the height, but each side keeps a usable minimum.
+            let top_h = if git_on { (avail * self.git_split).clamp(80.0_f32.min(avail), (avail - 120.0).max(80.0).min(avail)) } else { avail };
+            self.agent_cards(ui, t, width, top_h, &mut jump, &mut chip_click, &mut card_chip);
+            if git_on {
+                // Drag handle between the agent cards and the git graph (one hit-test per frame, nothing more).
+                let (handle, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::drag());
+                let active = resp.hovered() || resp.dragged();
+                if active {
+                    ui.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                if resp.dragged() && avail > 0.0 {
+                    self.git_split = ((top_h + resp.drag_delta().y) / avail).clamp(0.1, 0.9);
+                }
+                let y = handle.center().y;
+                let col = if active { Color32::from_rgb(110, 130, 200) } else { Color32::from_gray(50) };
+                ui.painter().line_segment([pos2(handle.left(), y), pos2(handle.right(), y)], egui::Stroke::new(if active { 2.0 } else { 1.0 }, col));
+                resp.on_hover_text("Drag to give the git graph more or less room");
+            }
+        }
+        if git_on {
+            // Without the agent cards the graph simply takes the room.
+            self.git_panel(ui);
+        } else if sec.git && !sec.agents && !self.git.state.dir.is_empty() && self.git.state.dir == dir {
+            ui.label(RichText::new("⎇  not a git repository").weak().size(12.0));
+        }
+        if let Some(id) = jump {
+            self.focus_pane(id);
+        }
+        if chip_click.is_some() {
+            self.chip_click = chip_click;
+        }
+        if let (Some(r), Some(pk)) = (card_chip, self.doc_picker.as_mut()) {
+            pk.chip = r; // follow the card when the panel scrolls
+        }
+    }
+
+    /// Claude session cards (subagents in a row under their orchestrator), or the empty-state critter.
+    #[allow(clippy::too_many_arguments)]
+    fn agent_cards(&self, ui: &mut Ui, t: f64, width: f32, top_h: f32, jump: &mut Option<PaneId>, chip_click: &mut Option<(PaneId, Rect, bool)>, card_chip: &mut Option<Rect>) {
         egui::ScrollArea::vertical().id_salt("agents").max_height(top_h).auto_shrink([false, false]).show(ui, |ui| {
             let mut any = false;
             for tab in &self.tabs {
@@ -1708,7 +1791,7 @@ impl App {
                                         cards.push(card.rect);
                                         let c = card.interact(Sense::click());
                                         if c.clicked() {
-                                            jump = Some(self.feeds.iter().find(|(_, f)| f.parent == id && f.agent_id == sub.id).map(|(i, _)| *i).unwrap_or(id));
+                                            *jump = Some(self.feeds.iter().find(|(_, f)| f.parent == id && f.agent_id == sub.id).map(|(i, _)| *i).unwrap_or(id));
                                         }
                                         if c.hovered() {
                                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1737,7 +1820,7 @@ impl App {
                     };
                     let rc = resp.interact(Sense::click());
                     if rc.clicked() {
-                        jump = Some(id);
+                        *jump = Some(id);
                     }
                     if rc.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1746,10 +1829,10 @@ impl App {
                     if let Some(s) = self.sessions.get(&id).filter(|s| !s.docs.is_empty()) {
                         let c = doc_chip(ui, resp.rect.right_bottom() - vec2(9.0, 8.0), egui::Align2::RIGHT_BOTTOM, s.docs.len(), s.docs_unseen(), true, id);
                         if c.clicked() {
-                            chip_click = Some((id, c.rect, true));
+                            *chip_click = Some((id, c.rect, true));
                         }
                         if self.doc_picker.as_ref().is_some_and(|p| p.pane == id && p.on_card) {
-                            card_chip = Some(c.rect);
+                            *card_chip = Some(c.rect);
                         }
                     }
                     ui.add_space(10.0);
@@ -1766,31 +1849,6 @@ impl App {
                 });
             }
         });
-        if git_on {
-            // Drag handle between the agent cards and the git graph (one hit-test per frame, nothing more).
-            let (handle, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::drag());
-            let active = resp.hovered() || resp.dragged();
-            if active {
-                ui.set_cursor_icon(egui::CursorIcon::ResizeVertical);
-            }
-            if resp.dragged() && avail > 0.0 {
-                self.git_split = ((top_h + resp.drag_delta().y) / avail).clamp(0.1, 0.9);
-            }
-            let y = handle.center().y;
-            let col = if active { Color32::from_rgb(110, 130, 200) } else { Color32::from_gray(50) };
-            ui.painter().line_segment([pos2(handle.left(), y), pos2(handle.right(), y)], egui::Stroke::new(if active { 2.0 } else { 1.0 }, col));
-            resp.on_hover_text("Drag to give the git graph more or less room");
-            self.git_panel(ui);
-        }
-        if let Some(id) = jump {
-            self.focus_pane(id);
-        }
-        if chip_click.is_some() {
-            self.chip_click = chip_click;
-        }
-        if let (Some(r), Some(pk)) = (card_chip, self.doc_picker.as_mut()) {
-            pk.chip = r; // follow the card when the panel scrolls
-        }
     }
 
     /// Slim system monitor above the Claude cards: CPU (with a 60 s graph), RAM, our own footprint, free disk.
@@ -2270,9 +2328,12 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.shortcuts(ctx);
 
+        // Hidden panel sections cost nothing: no sampling, no transcript scans for the cards' model labels.
         if self.show_overview {
-            self.sys.tick();
-            if self.last_model_scan.elapsed() > Duration::from_secs(3) {
+            if self.sections.stats {
+                self.sys.tick();
+            }
+            if (self.sections.agents || !self.feeds.is_empty()) && self.last_model_scan.elapsed() > Duration::from_secs(3) {
                 self.last_model_scan = Instant::now();
                 for s in self.sessions.values_mut() {
                     s.refresh_models();
@@ -2384,15 +2445,18 @@ impl eframe::App for App {
         if let Some(left) = self.notes.tick() {
             ctx.request_repaint_after(left);
         }
-        let animating = (self.show_overview && !self.sessions.is_empty()) || !self.feeds.is_empty() || self.panes.values().any(|p| p.claude != ClaudeState::None);
+        let animating = (self.show_overview && self.sections.agents && !self.sessions.is_empty()) || !self.feeds.is_empty() || self.panes.values().any(|p| p.claude != ClaudeState::None);
         ctx.request_repaint_after(Duration::from_millis(if animating { 33 } else { 150 }));
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
-        self.git.visible.store(self.show_overview, std::sync::atomic::Ordering::Relaxed);
+        // The git watcher only runs git while its section is on screen.
+        self.git.visible.store(self.show_overview && self.sections.git, std::sync::atomic::Ordering::Relaxed);
         if self.show_overview {
-            egui::Panel::right("agents").default_size(540.0).min_size(300.0).resizable(true).show(ui, |ui| self.agents_panel(ui));
+            let r = egui::Panel::right("agents").default_size(540.0).min_size(300.0).resizable(true).show(ui, |ui| self.agents_panel(ui));
+            // Right-click anywhere in the panel: choose its sections.
+            self.sections.context_menu(&r.response);
         }
 
         let t = ui.input(|i| i.time);

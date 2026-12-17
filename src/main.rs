@@ -16,6 +16,7 @@ mod mascot;
 mod notes;
 mod proto;
 mod snapshot;
+mod sidebar;
 mod sysstats;
 mod terminal;
 mod update;

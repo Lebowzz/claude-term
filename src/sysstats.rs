@@ -114,10 +114,16 @@ impl Sampler {
         }
     }
 
-    /// Sample at most once per second.
+    /// Sample at most once per second. Only called while the stats are shown.
     pub fn tick(&mut self) {
-        if self.last.elapsed() < Duration::from_secs(1) {
+        let gap = self.last.elapsed();
+        if gap < Duration::from_secs(1) {
             return;
+        }
+        if gap > Duration::from_secs(5) {
+            // Not sampled for a while (the stats were hidden): the old graph would be stitched to the new one.
+            self.prev_cpu = None;
+            self.cpu_hist.clear();
         }
         self.last = Instant::now();
         let (mut i, mut k, mut u) = (FileTime::default(), FileTime::default(), FileTime::default());
