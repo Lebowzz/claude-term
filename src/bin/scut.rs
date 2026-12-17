@@ -8,10 +8,23 @@
 //!   scut ctl focus                 focus this pane
 //!   scut open FILE...              view .md / .html files in a pane beside this one (detachable to a window)
 //!   scut info                      show whether we are inside scuttle
+//!   scut help                      list these commands
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+
+const HELP: &str = "\
+usage: scut <command> [args]
+
+  scut open FILE...               view .md / .html files in a pane beside this one
+  scut ctl run [--name N] CMD...  open a side pane running CMD (dev server, tests, logs...)
+  scut ctl split [h|v] [CMD...]   open a new pane beside this one (optionally running CMD)
+  scut ctl notify MESSAGE         raise a notification in scuttle's overview
+  scut ctl title TEXT             rename this pane
+  scut ctl focus                  focus this pane
+  scut info                       show whether we are inside scuttle
+  scut help                       show this help";
 
 fn dir() -> Option<PathBuf> {
     std::env::var_os("SCUTTLE_DIR").map(PathBuf::from)
@@ -32,6 +45,10 @@ fn append(file: PathBuf, line: String) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(|s| s.as_str()), Some("help" | "-h" | "--help" | "/?")) {
+        println!("{HELP}");
+        return;
+    }
     let Some(d) = dir() else {
         if args.first().map(|s| s.as_str()) == Some("info") {
             println!("not running inside scuttle");
@@ -52,7 +69,7 @@ fn main() {
         Some("ctl") => {
             let rest = &args[1..];
             if rest.is_empty() {
-                eprintln!("usage: scut ctl <split|run|notify|title|focus> ...");
+                eprintln!("usage: scut ctl <run|split|notify|title|focus> ...  (see `scut help`)");
                 std::process::exit(2);
             }
             let line = serde_json::json!({ "pane": pane(), "cmd": rest[0], "args": &rest[1..] }).to_string();
@@ -86,7 +103,7 @@ fn main() {
             println!("inside scuttle, pane {}", pane());
         }
         _ => {
-            eprintln!("usage: scut <open|ctl|info|hook>");
+            eprintln!("{HELP}");
             std::process::exit(2);
         }
     }

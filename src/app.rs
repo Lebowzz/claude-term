@@ -139,7 +139,9 @@ impl App {
         }
         let (client, integ, err) = match Client::connect(&cc.egui_ctx) {
             Ok(c) => {
-                let i = Integration::attach(c.welcome.run_dir.clone());
+                let mut i = Integration::attach(c.welcome.run_dir.clone());
+                // The daemon may predate this window (updates keep it running): give it our prompt and scut.
+                i.refresh_assets();
                 (Some(c), i, None)
             }
             Err(e) => (None, Integration::attach(std::path::PathBuf::new()), Some(e)),
