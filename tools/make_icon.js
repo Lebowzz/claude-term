@@ -1,7 +1,8 @@
 // Dev tool: renders the pixel critter into assets/icon.png and assets/icon.ico (PNG-compressed, 16-256 px).
 // Run:  node tools/make_icon.js
 const fs = require("fs"), zlib = require("zlib");
-const body = [222, 118, 84], hi = [243, 160, 128], lo = [140, 70, 50], ink = [24, 24, 30], bg = [28, 29, 36];
+// Palette = the idle critter green from src/mascot.rs (state_color Idle; hi/lo = mix 28% white / 38% black, as in mascot::draw).
+const body = [120, 190, 140], hi = [158, 208, 172], lo = [74, 118, 87], ink = [24, 24, 30], bg = [28, 29, 36];
 // 15x14 pixel grid, same silhouette as src/mascot.rs (awake).
 const G = Array.from({ length: 14 }, () => Array(15).fill(null));
 const R = (x, y, w, h, c) => { for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) G[y + j][x + i] = c; };
