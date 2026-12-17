@@ -1,5 +1,6 @@
 # Builds the release app, then the installer that embeds it, and writes dist\Scuttle-Setup.exe + its SHA-256
 # and dist\update.json (version + daemon protocol, read by the in-app updater).
+# Publishing also attaches LICENSE and THIRD-PARTY-NOTICES.md, whose notices must accompany the binaries.
 #
 #   tools\release.ps1             build only (any branch; use this on `sit` to test an installer)
 #   tools\release.ps1 -Publish    also tag vX.Y.Z and publish the GitHub release. Only from a clean,
@@ -36,5 +37,5 @@ $hash = (Get-FileHash dist\Scuttle-Setup.exe -Algorithm SHA256).Hash.ToLower()
 if ($Publish) {
   git tag -a $tag -m "Scuttle $version"
   git push origin $tag
-  gh release create $tag dist\Scuttle-Setup.exe dist\Scuttle-Setup.exe.sha256 dist\update.json --target master --title "Scuttle $version" --generate-notes
+  gh release create $tag dist\Scuttle-Setup.exe dist\Scuttle-Setup.exe.sha256 dist\update.json LICENSE THIRD-PARTY-NOTICES.md --target master --title "Scuttle $version" --generate-notes
 }
