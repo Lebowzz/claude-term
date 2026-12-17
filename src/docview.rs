@@ -9,6 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{Color32, RichText, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkScrollOptions, CommonMarkViewer};
 
+use crate::html2md::{self, Source};
+
 /// File extensions the viewer opens.
 pub fn is_doc(path: &Path) -> bool {
     matches!(ext(path).as_str(), "md" | "markdown" | "mdown" | "mkd" | "html" | "htm" | "xhtml")
@@ -45,6 +47,12 @@ pub struct Doc {
     /// Mermaid diagrams in the markdown: shown as code here, drawn by "open with diagrams" in the browser.
     diagrams: usize,
     browser_error: Option<String>,
+    /// For HTML: where the shown markdown came from (scripts can't run here).
+    source: Source,
+    /// The page loads Mermaid itself, so the original page draws the diagrams.
+    page_draws_mermaid: bool,
+    /// A markdown file the page's scripts load, shown in its place (and watched for changes).
+    fetched: Option<(PathBuf, Option<SystemTime>)>,
 }
 
 impl Doc {
@@ -60,6 +68,9 @@ impl Doc {
             history: Vec::new(),
             diagrams: 0,
             browser_error: None,
+            source: Source::Static,
+            page_draws_mermaid: false,
+            fetched: None,
         };
         d.load();
         d
@@ -70,13 +81,29 @@ impl Doc {
     }
 
     fn load(&mut self) {
-        self.modified = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        self.modified = mtime(&self.path);
         match std::fs::read(&self.path) {
             Ok(bytes) => {
                 let s = String::from_utf8_lossy(&bytes).into_owned();
                 self.error = None;
-                self.text = if is_html(&self.path) { crate::html2md::convert(&s) } else { s };
-                self.diagrams = if is_html(&self.path) { 0 } else { count_mermaid(&self.text) };
+                (self.source, self.page_draws_mermaid, self.fetched) = (Source::Static, false, None);
+                if is_html(&self.path) {
+                    let page = html2md::page(&s);
+                    (self.text, self.source, self.page_draws_mermaid) = (page.md, page.source, page.draws_mermaid);
+                    // A page that only fetches a markdown file next to it and renders that: show the file.
+                    if page.source == Source::Scripted {
+                        let base = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
+                        let md = page.fetches.iter().filter_map(|f| local_target(&base, f)).find_map(|p| std::fs::read(&p).ok().map(|b| (p, b)));
+                        if let Some((p, bytes)) = md {
+                            self.text = String::from_utf8_lossy(&bytes).into_owned();
+                            self.source = Source::Embedded;
+                            self.fetched = Some((p.clone(), mtime(&p)));
+                        }
+                    }
+                } else {
+                    self.text = s;
+                }
+                self.diagrams = count_mermaid(&self.text);
             }
             Err(e) => self.error = Some(format!("{}: {e}", self.path.display())),
         }
@@ -89,8 +116,7 @@ impl Doc {
             return false;
         }
         self.last_check = Instant::now();
-        let m = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        if m == self.modified {
+        if mtime(&self.path) == self.modified && self.fetched.as_ref().is_none_or(|(p, m)| mtime(p) == *m) {
             return false;
         }
         self.load();
@@ -161,16 +187,40 @@ impl Doc {
                 self.load();
             }
             ui.separator();
+            if html && self.source == Source::Scripted {
+                if self.error.is_none() {
+                    scripted_note(ui, path, !self.text.is_empty());
+                }
+            } else if html && self.source == Source::Embedded {
+                ui.horizontal_wrapped(|ui| {
+                    let what = match &self.fetched {
+                        Some((p, _)) => format!("ⓘ This page renders {} with JavaScript, which the preview can't run; showing that file.", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+                        None => "ⓘ This page renders its content with JavaScript, which the preview can't run; showing the source embedded in it.".into(),
+                    };
+                    ui.label(RichText::new(what).small().weak());
+                    if ui.small_button("Open in browser ↗").on_hover_text("See the page as its scripts render it").clicked() {
+                        open_external(path);
+                    }
+                });
+                ui.add_space(2.0);
+            }
             if self.diagrams > 0 {
                 ui.horizontal_wrapped(|ui| {
                     let n = self.diagrams;
                     ui.label(RichText::new(format!("◈ {n} Mermaid diagram{}, shown as code here.", if n == 1 { "" } else { "s" })).small().weak());
-                    if ui
-                        .small_button("Open with diagrams drawn ↗")
-                        .on_hover_text("Opens a local web page of this document in your browser with the diagrams drawn.\nThe Mermaid library loads from the internet; your document stays on this computer.")
-                        .clicked()
-                    {
-                        self.browser_error = self.open_rendered().err().map(|e| format!("could not write the preview page: {e}"));
+                    // A page that loads Mermaid draws them itself; otherwise write a page that does.
+                    let own_page = html && self.page_draws_mermaid;
+                    let hover = if own_page {
+                        "Opens the page in your browser, where its scripts draw the diagrams."
+                    } else {
+                        "Opens a local web page of this document in your browser with the diagrams drawn.\nThe Mermaid library loads from the internet; your document stays on this computer."
+                    };
+                    if ui.small_button("Open with diagrams drawn ↗").on_hover_text(hover).clicked() {
+                        if own_page {
+                            open_external(path);
+                        } else {
+                            self.browser_error = self.open_rendered().err().map(|e| format!("could not write the preview page: {e}"));
+                        }
                     }
                     if let Some(e) = &self.browser_error {
                         ui.colored_label(Color32::LIGHT_RED, RichText::new(e).small());
@@ -180,6 +230,9 @@ impl Doc {
             }
             if let Some(e) = &self.error {
                 ui.colored_label(Color32::LIGHT_RED, e);
+                return;
+            }
+            if html && self.source == Source::Scripted && self.text.is_empty() {
                 return;
             }
             let id = egui::Id::new(("doc", key));
@@ -238,6 +291,30 @@ impl Doc {
             }
         }
     }
+}
+
+/// The note shown instead of a page that builds its content with JavaScript.
+fn scripted_note(ui: &mut Ui, path: &Path, has_text: bool) {
+    ui.add_space(6.0);
+    egui::Frame::new().fill(Color32::from_rgb(0x26, 0x29, 0x36)).corner_radius(6).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("This page builds its content with JavaScript").strong().size(15.0).color(Color32::from_gray(235)));
+        ui.add_space(2.0);
+        ui.label(RichText::new("The preview here is lightweight and doesn't run scripts, so it can't show this page. Open it in your browser to see it.").color(Color32::from_gray(190)));
+        ui.add_space(8.0);
+        let button = egui::Button::new(RichText::new("🌐  Open in browser").strong().size(14.0)).fill(Color32::from_rgb(0x3a, 0x55, 0x9a)).min_size(egui::vec2(160.0, 30.0));
+        if ui.add(button).on_hover_text(path.display().to_string()).clicked() {
+            open_external(path);
+        }
+    });
+    if has_text {
+        ui.add_space(8.0);
+        ui.label(RichText::new("What the page shows before its scripts run:").small().weak());
+    }
+}
+
+fn mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// Number of ```mermaid (or ~~~mermaid) code blocks.
@@ -396,5 +473,29 @@ mod tests {
         assert_eq!(local_target(base, "https://example.com/a.md"), None);
         assert_eq!(local_target(base, "#section"), None);
         assert_eq!(local_target(base, "mailto:a@b.c"), None);
+    }
+
+    #[test]
+    fn html_page_previews_say_where_their_content_came_from() {
+        let dir = std::env::temp_dir().join(format!("scuttle-docview-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        let write = |name: &str, s: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, s).unwrap();
+            p
+        };
+        // Renders a markdown file next to it: that file is shown, diagrams and all.
+        write("notes/plan.md", "# Plan\n\n```mermaid\ngraph TD; A-->B\n```\n");
+        let d = Doc::open(write("fetch.html", "<main>Loading…</main><script src=marked.js></script><script>fetch('notes/plan.md').then(r => r.text()).then(t => main.innerHTML = marked.parse(t))</script>"), false);
+        assert_eq!((d.source, d.diagrams), (Source::Embedded, 1));
+        assert!(d.text.starts_with("# Plan") && !d.page_draws_mermaid);
+        assert_eq!(d.fetched.as_ref().map(|f| f.0.clone()), Some(dir.join("notes/plan.md")));
+        // Built by scripts from nothing recoverable.
+        let d = Doc::open(write("app.html", "<div id=root>Loading...</div><script src=bundle.js></script>"), false);
+        assert_eq!((d.source, d.text.as_str()), (Source::Scripted, "Loading..."));
+        // Embedded markdown with diagrams the page draws itself.
+        let d = Doc::open(write("embedded.html", "<main>Loading…</main><script src=marked.js></script><script type=module>import mermaid from 'mermaid.mjs'; const md = \"# T\\n\\n- a\\n\\n```mermaid\\ngraph TD; A-->B\\n```\"; main.innerHTML = marked.parse(md);</script>"), false);
+        assert_eq!((d.source, d.diagrams, d.page_draws_mermaid), (Source::Embedded, 1, true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
