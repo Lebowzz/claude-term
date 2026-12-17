@@ -102,6 +102,9 @@ pub struct App {
     pane_cwd: HashMap<PaneId, String>,
     show_overview: bool,
     auto_feed: bool,
+    /// Share of the agents panel (above the notes) given to the agent cards; the git graph gets the rest.
+    /// Dragged with the handle between them, saved with the workspace.
+    git_split: f32,
     show_help: bool,
     last_title: String,
     last_waiting: usize,
@@ -203,6 +206,7 @@ impl App {
             pane_cwd: HashMap::new(),
             show_overview: true,
             auto_feed: true,
+            git_split: 0.52,
             show_help: false,
             last_title: String::new(),
             last_waiting: 0,
@@ -347,6 +351,7 @@ impl App {
 
     fn restore_layout(&mut self, ws: &Value) {
         self.auto_feed = ws["auto_feed"].as_bool().unwrap_or(true);
+        self.git_split = ws["git_split"].as_f64().map_or(0.52, |v| (v as f32).clamp(0.1, 0.9));
         self.next_feed = ws["next_feed"].as_u64().unwrap_or(0);
         let mut feed_meta: HashMap<PaneId, (PaneId, String)> = HashMap::new();
         for f in ws["feeds"].as_array().into_iter().flatten() {
@@ -441,6 +446,7 @@ impl App {
             "feeds": self.feeds.iter().map(|(id, f)| serde_json::json!({ "id": id, "parent": f.parent, "agent_id": f.agent_id })).collect::<Vec<_>>(),
             "anchors": self.side_anchor.iter().map(|(k, v)| serde_json::json!([k, v])).collect::<Vec<_>>(),
             "auto_feed": self.auto_feed,
+            "git_split": (self.git_split * 100.0).round() / 100.0,
             "next_feed": self.next_feed,
             "docs": self.docs.iter().map(|(id, d)| { let d = d.lock().unwrap(); serde_json::json!({ "id": id, "path": d.path, "detached": d.detached }) }).collect::<Vec<_>>(),
             "next_doc": self.next_doc,
@@ -1661,7 +1667,8 @@ impl App {
         self.notes.show(ui, max_notes);
         let git_on = self.git.state.root.is_some();
         let avail = ui.available_height();
-        let top_h = if git_on { (avail * 0.52).max(200.0).min(avail) } else { avail };
+        // The agent cards get `git_split` of the height, but each side keeps a usable minimum.
+        let top_h = if git_on { (avail * self.git_split).clamp(80.0_f32.min(avail), (avail - 120.0).max(80.0).min(avail)) } else { avail };
         let mut chip_click = None;
         let mut card_chip = None;
         egui::ScrollArea::vertical().id_salt("agents").max_height(top_h).auto_shrink([false, false]).show(ui, |ui| {
@@ -1760,7 +1767,19 @@ impl App {
             }
         });
         if git_on {
-            ui.separator();
+            // Drag handle between the agent cards and the git graph (one hit-test per frame, nothing more).
+            let (handle, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::drag());
+            let active = resp.hovered() || resp.dragged();
+            if active {
+                ui.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if resp.dragged() && avail > 0.0 {
+                self.git_split = ((top_h + resp.drag_delta().y) / avail).clamp(0.1, 0.9);
+            }
+            let y = handle.center().y;
+            let col = if active { Color32::from_rgb(110, 130, 200) } else { Color32::from_gray(50) };
+            ui.painter().line_segment([pos2(handle.left(), y), pos2(handle.right(), y)], egui::Stroke::new(if active { 2.0 } else { 1.0 }, col));
+            resp.on_hover_text("Drag to give the git graph more or less room");
             self.git_panel(ui);
         }
         if let Some(id) = jump {
