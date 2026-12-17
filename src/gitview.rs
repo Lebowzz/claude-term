@@ -612,6 +612,21 @@ fn fetch(dir: &str) -> GitState {
     (*p.state).clone()
 }
 
+/// The work tree containing `dir` (the nearest ancestor with a `.git` entry), found without running git: a few
+/// stats. For the notes while the git section, and with it the watcher, is hidden.
+pub fn repo_root(dir: &str) -> Option<String> {
+    if dir.is_empty() {
+        return None;
+    }
+    let mut p = std::path::Path::new(dir);
+    loop {
+        if p.join(".git").exists() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+        p = p.parent()?;
+    }
+}
+
 /// Polls git for whichever directory the UI last asked about, while the UI says the panel is visible.
 pub struct Watcher {
     dir: Arc<Mutex<String>>,
@@ -685,6 +700,15 @@ mod tests {
 
     fn br(name: &str, current: bool) -> Branch {
         Branch { name: name.into(), current, ..Default::default() }
+    }
+
+    #[test]
+    fn repo_root_without_git() {
+        let here = env!("CARGO_MANIFEST_DIR");
+        let root = repo_root(&format!("{here}\\src")).expect("the crate is in a work tree");
+        assert!(std::path::Path::new(&root).join(".git").exists());
+        assert!(std::path::Path::new(here).starts_with(&root));
+        assert_eq!(repo_root(""), None);
     }
 
     fn lanes(segs: &[Seg]) -> Vec<u8> {

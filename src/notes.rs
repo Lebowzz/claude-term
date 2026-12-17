@@ -163,8 +163,9 @@ impl Notes {
         self.path.as_ref()
     }
 
-    /// The notes as a panel along the bottom of `ui`, at most `max_h` tall.
-    pub fn show(&mut self, ui: &mut Ui, max_h: f32) {
+    /// The notes as a panel along the bottom of `ui`, at most `max_h` tall (`fill`: exactly that, when nothing else
+    /// in the panel wants the room).
+    pub fn show(&mut self, ui: &mut Ui, max_h: f32, fill: bool) {
         let frame = egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 3, bottom: 2 });
         if !self.open {
             egui::Panel::bottom("notes-closed").resizable(false).exact_size(HEADER_H).frame(frame).show(ui, |ui| self.header(ui));
@@ -173,12 +174,16 @@ impl Notes {
         // Our own resize handle rather than egui's resizable panel: the preferred height stays ours, and a small
         // window only clamps what is shown (the preference is back when there is room again).
         let max_h = max_h.max(MIN_OPEN_H);
-        let r = egui::Panel::bottom("notes-open").resizable(false).exact_size(self.height.clamp(MIN_OPEN_H, max_h)).frame(frame).show(ui, |ui| {
+        let h = if fill { max_h } else { self.height.clamp(MIN_OPEN_H, max_h) };
+        let r = egui::Panel::bottom("notes-open").resizable(false).exact_size(h).frame(frame).show(ui, |ui| {
             self.header(ui);
             if self.open {
                 self.body(ui);
             }
         });
+        if fill {
+            return;
+        }
         let top = r.response.rect.top();
         let grip = egui::Rect::from_x_y_ranges(r.response.rect.x_range(), top - 3.0..=top + 3.0);
         let g = ui.interact(grip, egui::Id::new("notes-resize"), egui::Sense::drag());

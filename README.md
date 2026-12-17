@@ -88,6 +88,9 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
     with brief, current tool, elapsed time and tool-call count. The orchestrator sits on top and its subagents are
     laid out in a row beneath it. The lower half shows the project's git graph (branches, merges, tags, HEAD,
     uncommitted changes) when the project is a git repo.
+  - Pick what the panel shows with the `⋯` button next to "Agents" (or right-click the panel): counts, system
+    stats, agent cards, git, notes. Hidden parts take no room and do no work (no sampling, no git polling); the
+    choice is remembered.
   - A live feed window opens for every subagent, side by side in a strip under the parent pane.
   - "Needs you" banner + tab highlight when a permission prompt is waiting (`Ctrl+Shift+J` jumps to it).
 - **For Claude to use** (on PATH inside the terminal as `scut`):
@@ -104,6 +107,7 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
 | Ctrl+Shift+Z | Zoom focused pane |
 | Ctrl+Shift+Q (twice) | Quit and end all sessions |
 | Ctrl+Shift+O | Toggle agents panel |
+| `⋯` / right-click the panel | Show or hide its parts |
 | Ctrl+Shift+F | Toggle automatic subagent feeds |
 | Ctrl+Shift+J | Jump to the agent that needs you |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
