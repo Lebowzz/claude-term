@@ -948,8 +948,14 @@ impl App {
                 }
                 self.ctx.request_repaint();
             }
-            // chord <ctrl-tab|ctrl-shift-tab>: a synthetic key press through egui, for shortcut tests.
+            // chord <ctrl-tab|ctrl-shift-tab|ctrl-c>: a synthetic key press through egui, for shortcut tests.
             "chord" => {
+                if args.first().map(String::as_str) == Some("ctrl-c") {
+                    // What egui turns Ctrl+C into.
+                    self.dev_input.push_back(vec![egui::Event::Copy]);
+                    self.ctx.request_repaint();
+                    return;
+                }
                 let modifiers = match args.first().map(|s| s.as_str()) {
                     Some("ctrl-tab") => Modifiers::CTRL,
                     Some("ctrl-shift-tab") => SHIFT_CTRL,

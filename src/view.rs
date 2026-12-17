@@ -6,7 +6,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use alacritty_terminal::grid::Scroll;
-use egui::{Align2, Color32, FontId, Key, Modifiers, PointerButton, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::terminal::Pane;
 
@@ -181,6 +181,9 @@ pub fn paint(ui: &mut Ui, pane: &Pane, rect: Rect, focused: bool, show_tag: bool
         }
     }
     let scrolled = content.display_offset;
+    // Top-right corner of the selection's last cell, if on screen: where the "Copied" pill goes after Ctrl+C.
+    let sel_end = sel.map(|s| s.end).map(|e| (e.column.0, e.line.0 + offset)).filter(|&(_, row)| row >= 0 && row < pane.rows as i32);
+    let sel_end = sel_end.map(|(col, row)| pos2(snap_x(col + 1), snap_y(row)));
     drop(term);
 
     // "Scrolled back" pill: shows how far up we are; click to return to the live screen.
@@ -215,6 +218,69 @@ pub fn paint(ui: &mut Ui, pane: &Pane, rect: Rect, focused: bool, show_tag: bool
         ui.painter().rect_filled(tag, 6.0, fill);
         ui.painter().galley(tag.min + vec2(6.0, 2.0), g, Color32::WHITE);
     }
+    paint_copied(ui, pane, rect, sel_end);
+}
+
+/// "Copied" pill after a selection is copied: solid for a moment, then fades out. While it shows it asks for
+/// one repaint at the end of the solid phase and ~30 fps during the short fade; nothing at all afterwards.
+const COPIED_SOLID: f64 = 0.7;
+const COPIED_FADE: f64 = 0.35;
+
+#[derive(Clone, Copy)]
+struct Copied {
+    pane: u64,
+    at: f64,
+    /// Pointer position for mouse copies; keyboard copies use the end of the selection.
+    pos: Option<Pos2>,
+}
+
+fn copied_id() -> egui::Id {
+    egui::Id::unique("scuttle-copied")
+}
+
+/// Put `text` on the clipboard and flash the "Copied" pill in this pane.
+fn copy_with_feedback(ui: &Ui, pane: &Pane, text: String, pos: Option<Pos2>) {
+    ui.ctx().copy_text(text);
+    let at = ui.input(|i| i.time);
+    ui.data_mut(|d| d.insert_temp(copied_id(), Copied { pane: pane.id, at, pos }));
+    ui.ctx().request_repaint();
+}
+
+/// (opacity, seconds until the next repaint is needed) for a pill `age` seconds old; None once it is gone.
+fn copied_phase(age: f64) -> Option<(f32, f64)> {
+    if !(0.0..COPIED_SOLID + COPIED_FADE).contains(&age) {
+        None
+    } else if age < COPIED_SOLID {
+        Some((1.0, COPIED_SOLID - age))
+    } else {
+        Some(((1.0 - (age - COPIED_SOLID) / COPIED_FADE) as f32, 1.0 / 30.0))
+    }
+}
+
+fn paint_copied(ui: &Ui, pane: &Pane, rect: Rect, sel_end: Option<Pos2>) {
+    let Some(c) = ui.data(|d| d.get_temp::<Copied>(copied_id())) else { return };
+    if c.pane != pane.id {
+        return;
+    }
+    let Some((alpha, next)) = copied_phase(ui.input(|i| i.time) - c.at) else {
+        ui.data_mut(|d| d.remove::<Copied>(copied_id()));
+        return;
+    };
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(next));
+
+    let g = ui.painter().layout_no_wrap("✓ Copied".into(), FontId::proportional(12.0), Color32::WHITE.gamma_multiply(alpha));
+    let size = g.size() + vec2(16.0, 6.0);
+    // Just above and right of the anchor, kept inside the pane; below it when there is no room above.
+    let anchor = c.pos.or(sel_end).unwrap_or(pos2(rect.right(), rect.top()));
+    let mut min = anchor + vec2(8.0, -size.y - 6.0);
+    if min.y < rect.top() + 4.0 {
+        min.y = anchor.y + 20.0;
+    }
+    min.x = min.x.min(rect.right() - size.x - 6.0).max(rect.left() + 6.0);
+    min.y = min.y.min(rect.bottom() - size.y - 6.0).max(rect.top() + 4.0);
+    let pill = Rect::from_min_size(min, size);
+    ui.painter().rect_filled(pill, 9.0, Color32::from_rgb(60, 80, 150).gamma_multiply(alpha));
+    ui.painter().galley(pill.min + vec2(8.0, 3.0), g, Color32::WHITE);
 }
 
 fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
@@ -321,7 +387,7 @@ pub fn handle_keyboard(ui: &Ui, pane: &Pane) {
             egui::Event::Copy => {
                 let sel = pane.term.lock().unwrap().selection_to_string();
                 match sel {
-                    Some(s) if !s.is_empty() => ui.ctx().copy_text(s),
+                    Some(s) if !s.is_empty() => copy_with_feedback(ui, pane, s, None),
                     _ => pane.write(&[0x03]),
                 }
             }
@@ -389,7 +455,8 @@ pub fn handle_mouse(ui: &Ui, pane: &Pane, rect: Rect, resp: &egui::Response) {
     // Copy on select: when a drag ends, or a word/line is picked by double/triple click.
     if resp.drag_stopped_by(PointerButton::Primary) || resp.double_clicked() || resp.triple_clicked() {
         if let Some(s) = term.selection_to_string().filter(|s| !s.is_empty()) {
-            ui.ctx().copy_text(s);
+            let pos = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+            copy_with_feedback(ui, pane, s, pos);
         }
     }
 
@@ -470,6 +537,16 @@ fn wheel_bytes(mode: TermMode, lines: i32, at: Point) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_pill_is_solid_then_fades_then_stops_repainting() {
+        // Solid: one repaint scheduled for the end of the solid phase, not every frame.
+        assert_eq!(copied_phase(0.2), Some((1.0, COPIED_SOLID - 0.2)));
+        let (alpha, next) = copied_phase(COPIED_SOLID + COPIED_FADE / 2.0).unwrap();
+        assert!((alpha - 0.5).abs() < 1e-3 && next < 0.05);
+        assert_eq!(copied_phase(COPIED_SOLID + COPIED_FADE), None);
+        assert_eq!(copied_phase(-1.0), None);
+    }
 
     #[test]
     fn wheel_goes_where_the_program_wants_it() {
