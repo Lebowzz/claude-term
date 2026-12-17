@@ -1836,28 +1836,45 @@ impl App {
             .response
     }
 
-    /// The lower half of the panel: branch graph of the project's git history.
-    fn git_panel(&self, ui: &mut Ui) {
-        const PALETTE: [Color32; 6] = [
+    /// Lane palette shared by the branch overview and the graph.
+    fn lane_color(c: u8) -> Color32 {
+        const PALETTE: [Color32; 8] = [
             Color32::from_rgb(120, 165, 245),
-            Color32::from_rgb(120, 190, 140),
+            Color32::from_rgb(120, 200, 140),
             Color32::from_rgb(245, 175, 65),
             Color32::from_rgb(200, 130, 230),
             Color32::from_rgb(90, 200, 210),
             Color32::from_rgb(235, 110, 110),
+            Color32::from_rgb(240, 140, 190),
+            Color32::from_rgb(185, 210, 95),
         ];
-        const RH: f32 = 22.0;
-        const LANE_W: f32 = 12.0;
-        let st = &self.git.state;
+        match c {
+            gitview::ANON => Color32::from_gray(125),
+            gitview::DETACHED => Color32::from_rgb(225, 228, 235),
+            c => PALETTE[c as usize % PALETTE.len()],
+        }
+    }
+
+    /// The lower half of the panel: branch overview and the graph of the project's git history.
+    fn git_panel(&self, ui: &mut Ui) {
+        let st = &*self.git.state;
         let repo = st.root.as_deref().and_then(|r| r.rsplit(['/', '\\']).next()).unwrap_or("");
+        let cur_color = if st.detached { gitview::DETACHED } else { st.branches.first().filter(|b| b.current).map_or(gitview::ANON, |b| b.color) };
         ui.horizontal(|ui| {
             ui.label(RichText::new("⎇").size(15.0).color(Color32::from_gray(170)));
-            ui.label(RichText::new(&st.branch).strong().size(13.5));
+            if st.detached {
+                ui.label(RichText::new(format!("detached at {}", st.head)).strong().size(13.5).color(Self::lane_color(cur_color)));
+            } else {
+                ui.label(RichText::new(&st.branch).strong().size(13.5).color(Self::lane_color(cur_color)));
+            }
             if st.dirty > 0 {
                 Self::state_chip(ui, &format!("{} uncommitted", st.dirty), state_color(AgentState::Waiting));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(repo).weak().size(12.0));
+                if !st.branches_label.is_empty() {
+                    ui.label(RichText::new(&st.branches_label).weak().size(11.0));
+                }
             });
         });
         if st.commits.is_empty() {
@@ -1865,59 +1882,234 @@ impl App {
             ui.label(RichText::new("No commits yet").weak());
             return;
         }
-        let lanes = st.rows.iter().map(|r| r.node.max(r.parents.iter().copied().max().unwrap_or(0)).max(r.pass.iter().copied().max().unwrap_or(0)) + 1).max().unwrap_or(1).min(8);
-        let gw = lanes as f32 * LANE_W + 10.0;
+        let hovered = Self::git_branches(ui, st);
+        ui.add_space(3.0);
+        Self::git_graph(ui, st, hovered);
+    }
+
+    /// Compact branch list: lane color, name, commits ahead/behind the current branch, upstream state, age.
+    /// The current branch (or detached HEAD) comes first, highlighted. Returns the color of the hovered branch.
+    fn git_branches(ui: &mut Ui, st: &gitview::GitState) -> Option<u8> {
+        const BH: f32 = 19.0;
+        let rows = st.branches.len() + st.detached as usize;
+        if rows == 0 {
+            return None;
+        }
+        let cur_name = if st.detached { "HEAD" } else { st.branch.as_str() };
+        let mut hovered = None;
+        let font = FontId::proportional(11.5);
+        let dark = Color32::from_rgb(22, 23, 26);
+        egui::ScrollArea::vertical().id_salt("git_branches").max_height(BH * 4.5).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for i in 0..rows {
+                let b = if st.detached { i.checked_sub(1).map(|i| &st.branches[i]) } else { Some(&st.branches[i]) };
+                let (color, current) = b.map_or((gitview::DETACHED, true), |b| (b.color, b.current));
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), BH), Sense::hover());
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let col = Self::lane_color(color);
+                let p = ui.painter_at(rect);
+                let mid = rect.center().y;
+                if current {
+                    p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 4.0, col.gamma_multiply(0.15));
+                } else if resp.hovered() {
+                    p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 4.0, Color32::from_gray(36));
+                }
+                p.rect_filled(Rect::from_min_size(pos2(rect.left() + 3.0, rect.top() + 4.0), vec2(3.0, BH - 8.0)), 1.5, col);
+                // fixed columns from the right: age, upstream, relation to HEAD; the name gets the rest
+                let age_x = rect.right() - 6.0;
+                let up_x = age_x - 34.0;
+                let rel_x = up_x - 46.0;
+                let name_x = rel_x - 62.0;
+                if let Some(b) = b {
+                    p.text(pos2(age_x, mid), egui::Align2::RIGHT_CENTER, &b.age, font.clone(), Color32::from_gray(115));
+                    let up_col = if b.up_gone {
+                        Color32::from_rgb(235, 110, 110).gamma_multiply(0.8)
+                    } else if b.up_ahead == 0 && b.up_behind == 0 {
+                        Color32::from_rgb(120, 190, 140).gamma_multiply(0.8)
+                    } else {
+                        Color32::from_rgb(245, 175, 65)
+                    };
+                    p.text(pos2(up_x, mid), egui::Align2::RIGHT_CENTER, &b.up_label, font.clone(), up_col);
+                }
+                if current {
+                    let g = p.layout_no_wrap("HEAD".to_string(), FontId::proportional(10.5), dark);
+                    let chip = Rect::from_min_size(pos2(rel_x - g.size().x - 10.0, mid - 7.5), vec2(g.size().x + 10.0, 15.0));
+                    p.rect_filled(chip, 4.0, col);
+                    p.galley(pos2(chip.left() + 5.0, mid - g.size().y / 2.0), g, dark);
+                } else if let Some(b) = b {
+                    let r = p.text(pos2(rel_x, mid), egui::Align2::RIGHT_CENTER, &b.behind_label, font.clone(), Color32::from_gray(120));
+                    p.text(pos2(r.left() - 4.0, mid), egui::Align2::RIGHT_CENTER, &b.ahead_label, font.clone(), col);
+                }
+                let np = ui.painter_at(Rect::from_min_max(rect.min, pos2(name_x, rect.max.y)));
+                let name_col = if current { col } else { Color32::from_gray(205) };
+                match b {
+                    Some(b) => np.text(pos2(rect.left() + 12.0, mid), egui::Align2::LEFT_CENTER, &b.name, FontId::proportional(12.5), name_col),
+                    None => np.text(pos2(rect.left() + 12.0, mid), egui::Align2::LEFT_CENTER, format!("detached at {}", st.head), FontId::proportional(12.5), name_col),
+                };
+                if resp.hovered() {
+                    hovered = Some(color);
+                    let Some(b) = b else {
+                        resp.on_hover_text(format!("HEAD is detached at {}: not on any branch.\nCommits made here belong to no branch until you create one.", st.head));
+                        continue;
+                    };
+                    let mut s = format!("{}  {}\n{}\nlast commit {} ago", b.name, b.tip, b.subject, b.age);
+                    match b.vs_head {
+                        _ if b.current => s.push_str("\n\nthe checked-out branch (HEAD)"),
+                        Some((0, 0)) => s.push_str(&format!("\n\nsame commit as {cur_name}")),
+                        Some((0, n)) => s.push_str(&format!("\n\nfully merged into {cur_name} ({cur_name} is {n} ahead)")),
+                        Some((a, n)) => s.push_str(&format!("\n\n+{a}: commits not in {cur_name}\n−{n}: {cur_name} commits it does not have")),
+                        None => {}
+                    }
+                    if b.upstream.is_empty() {
+                        s.push_str("\nno upstream (local only)");
+                    } else if b.up_gone {
+                        s.push_str(&format!("\nupstream {} is gone", b.upstream));
+                    } else if b.up_ahead == 0 && b.up_behind == 0 {
+                        s.push_str(&format!("\nin sync with {}", b.upstream));
+                    } else {
+                        s.push_str(&format!("\n{} to push, {} to pull ({})", b.up_ahead, b.up_behind, b.upstream));
+                    }
+                    resp.on_hover_text(s);
+                }
+            }
+        });
+        hovered
+    }
+
+    /// Lane graph: the current branch's line thick and bright, history outside HEAD dimmed, merges as rings,
+    /// fork points where lanes converge, branch labels in their lane's color. `hovered` highlights one branch.
+    fn git_graph(ui: &mut Ui, st: &gitview::GitState, hovered: Option<u8>) {
+        use gitview::{ChipKind, Seg};
+        const RH: f32 = 22.0;
+        let width = ui.available_width();
+        let max_vis = (((width * 0.35 - 12.0) / 5.0) as usize).max(2);
+        let lanes = st.lanes.clamp(1, max_vis);
+        let lane_w = ((width * 0.3) / lanes as f32).clamp(5.0, 12.0);
+        let gw = 8.0 + lanes as f32 * lane_w + 4.0;
+        let bg = ui.visuals().panel_fill;
+        let dark = Color32::from_rgb(22, 23, 26);
+        let eff = |s: Seg| match hovered {
+            Some(h) => if s.color == h { 2 } else { 0 },
+            None => s.emph,
+        };
+        let stroke = |s: Seg| {
+            let col = Self::lane_color(s.color);
+            match eff(s) {
+                2 => egui::Stroke::new(2.6, col),
+                1 => egui::Stroke::new(1.5, col.gamma_multiply(0.8)),
+                _ => egui::Stroke::new(1.2, col.gamma_multiply(0.4)),
+            }
+        };
         egui::ScrollArea::vertical().id_salt("git").auto_shrink([false, false]).show_rows(ui, RH, st.commits.len(), |ui, range| {
             for i in range {
                 let (c, row) = (&st.commits[i], &st.rows[i]);
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), RH), Sense::hover());
                 let p = ui.painter_at(rect);
-                let x = |lane: usize| rect.left() + 8.0 + lane.min(7) as f32 * LANE_W;
-                let col = |lane: usize| PALETTE[lane % PALETTE.len()];
+                let x = |lane: u8| rect.left() + 8.0 + (lane as usize).min(lanes - 1) as f32 * lane_w;
                 let (top, mid, bot) = (rect.top(), rect.center().y, rect.bottom());
-                for &l in &row.pass {
-                    p.line_segment([pos2(x(l), top), pos2(x(l), bot)], egui::Stroke::new(1.6, col(l)));
+                let nx = x(row.node.min(255) as u8);
+                // dim lines first, so the emphasized ones stay on top
+                for level in 0..3 {
+                    for &s in row.pass.iter().filter(|s| eff(**s) == level) {
+                        p.line_segment([pos2(x(s.lane), top), pos2(x(s.lane), bot)], stroke(s));
+                    }
+                    if let Some(s) = row.top.filter(|s| eff(*s) == level) {
+                        p.line_segment([pos2(nx, top), pos2(nx, mid)], stroke(s));
+                    }
+                    // a lane from another branch ending here: it forked from this commit
+                    for &s in row.joins.iter().filter(|s| eff(**s) == level) {
+                        let (a, b) = (pos2(x(s.lane), top), pos2(nx, mid));
+                        p.add(egui::epaint::QuadraticBezierShape::from_points_stroke([a, pos2(a.x, b.y), b], false, Color32::TRANSPARENT, stroke(s)));
+                    }
+                    // first parent straight down; a merged-in parent curves out to its own lane
+                    for &s in row.parents.iter().filter(|s| eff(**s) == level) {
+                        let (a, b) = (pos2(nx, mid), pos2(x(s.lane), bot));
+                        if (a.x - b.x).abs() < 0.5 {
+                            p.line_segment([a, b], stroke(s));
+                        } else {
+                            p.add(egui::epaint::QuadraticBezierShape::from_points_stroke([a, pos2(b.x, a.y), b], false, Color32::TRANSPARENT, stroke(s)));
+                        }
+                    }
                 }
-                if row.has_top {
-                    p.line_segment([pos2(x(row.node), top), pos2(x(row.node), mid)], egui::Stroke::new(1.6, col(row.node)));
+                let node = Seg { lane: 0, color: row.color, emph: row.emph };
+                let ne = eff(node);
+                let ncol = if ne == 0 { Self::lane_color(row.color).gamma_multiply(0.45) } else { Self::lane_color(row.color) };
+                let center = pos2(nx, mid);
+                let r = if ne == 2 { 4.6 } else { 3.8 };
+                if row.is_merge() {
+                    p.circle_filled(center, r + 0.8, bg);
+                    p.circle_stroke(center, r + 0.2, egui::Stroke::new(2.0, ncol));
+                } else {
+                    p.circle_filled(center, r, ncol);
                 }
-                for &l in &row.parents {
-                    p.line_segment([pos2(x(row.node), mid), pos2(x(l), bot)], egui::Stroke::new(1.6, col(l)));
-                }
-                let is_head = c.refs.iter().any(|r| r.starts_with("HEAD"));
-                p.circle_filled(pos2(x(row.node), mid), if is_head { 5.0 } else { 3.8 }, col(row.node));
+                let is_head = !st.head.is_empty() && c.hash.starts_with(&st.head);
                 if is_head {
-                    p.circle_stroke(pos2(x(row.node), mid), 6.5, egui::Stroke::new(1.2, Color32::WHITE));
+                    p.circle_stroke(center, r + 2.8, egui::Stroke::new(1.4, Color32::WHITE));
                 }
 
                 // right-aligned age + author, then ref chips and subject in the space left over
-                let right = p.text(pos2(rect.right() - 6.0, mid), egui::Align2::RIGHT_CENTER, format!("{} · {}", c.age, trunc(&c.author, 14)), FontId::proportional(11.0), Color32::from_gray(110));
+                let right = p.text(pos2(rect.right() - 6.0, mid), egui::Align2::RIGHT_CENTER, &c.meta, FontId::proportional(11.0), Color32::from_gray(110));
                 let text_p = ui.painter_at(Rect::from_min_max(rect.min, pos2(right.left() - 8.0, rect.max.y)));
-                let mut cx = rect.left() + gw;
-                let hash = text_p.text(pos2(cx, mid), egui::Align2::LEFT_CENTER, &c.hash[..c.hash.len().min(7)], FontId::monospace(11.0), Color32::from_gray(105));
-                cx = hash.right() + 8.0;
-                for r in &c.refs {
-                    if r.ends_with("/HEAD") {
-                        continue;
-                    }
-                    let (name, color) = if let Some(b) = r.strip_prefix("HEAD -> ") {
-                        (b.to_string(), Color32::from_rgb(120, 190, 140))
-                    } else if let Some(tg) = r.strip_prefix("tag: ") {
-                        (format!("🏷 {tg}"), Color32::from_rgb(240, 200, 80))
-                    } else if r.contains('/') {
-                        (r.clone(), Color32::from_rgb(120, 165, 245))
-                    } else {
-                        (r.clone(), Color32::from_rgb(200, 130, 230))
+                let in_head = c.reach > 0;
+                let hash = text_p.text(pos2(rect.left() + gw, mid), egui::Align2::LEFT_CENTER, &c.hash[..c.hash.len().min(7)], FontId::monospace(11.0), Color32::from_gray(if in_head { 105 } else { 80 }));
+                let mut cx = hash.right() + 8.0;
+                for ch in &c.chips {
+                    let col = Self::lane_color(ch.color);
+                    let (text, fill, edge, tcol) = match ch.kind {
+                        ChipKind::Head | ChipKind::Detached => (ch.text.clone(), col, col, dark),
+                        ChipKind::Local => (ch.text.clone(), col.gamma_multiply(0.18), col.gamma_multiply(0.6), col),
+                        ChipKind::Remote => (ch.text.clone(), Color32::TRANSPARENT, col.gamma_multiply(0.35), col.gamma_multiply(0.75)),
+                        ChipKind::Tag => {
+                            let amber = Color32::from_rgb(240, 200, 80);
+                            (ch.text.clone(), amber.gamma_multiply(0.14), amber.gamma_multiply(0.45), amber)
+                        }
+                        ChipKind::More => (ch.text.clone(), Color32::from_gray(40), Color32::from_gray(70), Color32::from_gray(170)),
                     };
-                    let g = text_p.layout_no_wrap(name, FontId::proportional(11.0), color);
+                    let g = text_p.layout_no_wrap(text, FontId::proportional(11.0), tcol);
                     let chip = Rect::from_min_size(pos2(cx, mid - 8.0), vec2(g.size().x + 10.0, 16.0));
-                    text_p.rect_filled(chip, 4.0, color.gamma_multiply(0.16));
-                    text_p.rect_stroke(chip, 4.0, egui::Stroke::new(1.0, color.gamma_multiply(0.55)), egui::StrokeKind::Inside);
-                    text_p.galley(pos2(cx + 5.0, mid - g.size().y / 2.0), g, color);
+                    text_p.rect_filled(chip, 4.0, fill);
+                    text_p.rect_stroke(chip, 4.0, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+                    text_p.galley(pos2(cx + 5.0, mid - g.size().y / 2.0), g, tcol);
                     cx = chip.right() + 5.0;
                 }
-                text_p.text(pos2(cx, mid), egui::Align2::LEFT_CENTER, &c.subject, FontId::proportional(12.5), Color32::from_gray(214));
-                resp.on_hover_text(format!("{}\n{} · {}\n\n{}", c.hash, c.author, c.age, c.subject));
+                text_p.text(pos2(cx, mid), egui::Align2::LEFT_CENTER, &c.subject, FontId::proportional(12.5), Color32::from_gray(if in_head { 214 } else { 140 }));
+                if resp.hovered() {
+                    let short = |h: &str| h[..h.len().min(7)].to_string();
+                    let mut s = format!("{}\n{} · {}", c.hash, c.author, c.age);
+                    if c.parents.len() > 1 {
+                        // name the merged-in side by the branch that owns it, when there is one
+                        let named = |h: &String| {
+                            let owner = st.commits.iter().find(|p| p.hash == *h).map(|p| p.owner);
+                            match owner.and_then(|o| st.branch_by_color(o)) {
+                                Some(b) => format!("{} ({})", b.name, short(h)),
+                                None => short(h),
+                            }
+                        };
+                        let others: Vec<String> = c.parents[1..].iter().map(named).collect();
+                        s.push_str(&format!("\nmerge: brings {} into {}", others.join(", "), named(&c.parents[0])));
+                    }
+                    if row.is_fork() {
+                        s.push_str(&format!("\nfork point: {} lines meet here", row.joins.len() + 1));
+                    }
+                    match c.owner {
+                        gitview::DETACHED => s.push_str("\non the detached HEAD"),
+                        o => {
+                            if let Some(b) = st.branch_by_color(o) {
+                                s.push_str(&format!("\nbranch: {}", b.name));
+                            }
+                        }
+                    }
+                    if !in_head {
+                        s.push_str(&format!("\nnot in {}", if st.detached { "HEAD" } else { st.branch.as_str() }));
+                    }
+                    if !c.refs.is_empty() {
+                        s.push_str(&format!("\nrefs: {}", c.refs.join(", ")));
+                    }
+                    s.push_str(&format!("\n\n{}", c.subject));
+                    resp.on_hover_text(s);
+                }
             }
         });
     }
