@@ -54,7 +54,10 @@ new version in place and restarts the window, which re-attaches to the running d
 sessions keep running, even mid-task. Only if a release changes the daemon protocol do sessions restart: the
 layout is saved, every pane comes back in its directory and each Claude chat is resumed (`claude --resume`). If
 Claude is busy at that moment you are asked first (update now, when idle, or cancel).
-Only releases tagged on `master` are offered (pre-releases never are).
+Only releases tagged on `master` are offered (pre-releases and drafts never are; GitHub's compare API must confirm
+master contains the tag's commit, and if that check can't be made nothing is offered). The installer is only run if
+it matches the release's published `Scuttle-Setup.exe.sha256`. If a newer build is already installed on disk (by
+another window, or a test installer you ran from `sit`), the button only offers to restart into it.
 
 ## Footprint
 
