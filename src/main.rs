@@ -12,6 +12,7 @@ mod html2md;
 mod glyphs;
 mod integration;
 mod layout;
+mod links;
 mod mascot;
 mod notes;
 mod proto;

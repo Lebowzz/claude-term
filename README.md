@@ -67,6 +67,10 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
 
 - **Terminal:** ConPTY shell panes, full VT emulation (`alacritty_terminal`), truecolor, 5k-line scrollback,
   mouse selection (drag / double-click word / triple-click line), copy on select, right-click paste, Ctrl+C / Ctrl+V, scrolled-back indicator.
+  Apps that turn on mouse reporting (Claude Code, vim, htop…) get clicks, drags and the wheel; hold Shift to select
+  or right-click paste there instead. Ctrl+click opens links (OSC 8 hyperlinks and plain `http(s)://` URLs; hold Ctrl
+  to see them underlined): web links in your browser, `.md` / `.html` files in the document viewer, other files in
+  their default app.
   Box-drawing and block characters are drawn procedurally so lines and Claude's logo are seamless.
 - **Multiplexer:** tabs, side-by-side and stacked splits with draggable dividers, pane zoom, pane name tags.
 - **Document viewer:** `scut open notes.md` (or drop a file on the window) shows rendered markdown in a pane
@@ -106,6 +110,8 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
 | Ctrl+PgUp / PgDn | Previous / next tab |
 | Alt+Arrows | Move between panes |
 | Select with mouse / right-click | Copy (automatic) / paste |
+| Shift+drag / Shift+right-click | Select / paste in apps that use the mouse (Claude Code) |
+| Ctrl+click | Open a link or file |
 | Mouse wheel | Scroll back; in full-screen apps like Claude Code, scrolls the app |
 
 ## How the Claude integration works
