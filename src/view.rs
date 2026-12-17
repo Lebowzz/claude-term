@@ -5,7 +5,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use egui::{Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::terminal::Pane;
@@ -246,7 +246,12 @@ fn copied_id() -> egui::Id {
 
 /// Put `text` on the clipboard and flash the "Copied" pill in this pane.
 fn copy_with_feedback(ui: &Ui, pane: &Pane, text: String, pos: Option<Pos2>) {
-    ui.ctx().copy_text(text);
+    if std::env::var_os("SCUTTLE_DEV").is_some() {
+        // Test runs never touch the user's clipboard.
+        let _ = std::fs::write(crate::proto::base_dir().join("dev-copied.txt"), &text);
+    } else {
+        ui.ctx().copy_text(text);
+    }
     let at = ui.input(|i| i.time);
     ui.data_mut(|d| d.insert_temp(copied_id(), Copied { pane: pane.id, at, pos }));
     ui.ctx().request_repaint();
@@ -415,13 +420,37 @@ fn paste(pane: &Pane, text: &str, bracketed: bool) {
     }
 }
 
-/// Read text from the system clipboard (egui only lets us write it).
+/// Read text from the system clipboard (egui only lets us write it). Test runs (SCUTTLE_DEV) never read the
+/// user's clipboard: they paste `<SCUTTLE_HOME>/dev-clipboard.txt` instead.
 fn clipboard_text() -> Option<String> {
+    if std::env::var_os("SCUTTLE_DEV").is_some() {
+        return std::fs::read_to_string(crate::proto::base_dir().join("dev-clipboard.txt")).ok().filter(|t| !t.is_empty());
+    }
     arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.is_empty())
 }
 
-/// Mouse selection and scrolling. Finishing a selection copies it; right-click pastes. `resp` is the interaction response for the pane rect.
-pub fn handle_mouse(ui: &Ui, pane: &Pane, rect: Rect, resp: &egui::Response) {
+/// Per-pane pointer state kept across frames (egui temp data).
+#[derive(Clone, Copy, Default, PartialEq)]
+struct MouseTrack {
+    /// Buttons (bit = button code 0 left, 1 middle, 2 right) whose press went to the program: their
+    /// release and drag motion go there too, even if the pointer leaves the pane.
+    held: u8,
+    /// Cell of the last report, so motion within one cell sends nothing.
+    last: Option<(usize, usize)>,
+    /// A Shift+drag selection is in progress while the program has mouse reporting on.
+    selecting: bool,
+}
+
+/// Mouse input for a pane. `resp` is the interaction response for the pane rect.
+///
+/// - The program has not enabled mouse reporting (a plain shell), or the view is scrolled back, or Shift is held:
+///   Scuttle's own selection (drag / double-click word / triple-click line; finishing copies it), right-click
+///   pastes, the wheel scrolls our scrollback.
+/// - Mouse reporting on (e.g. Claude Code): left / middle / right press and release go to the program, plus drag
+///   motion (1002) or all motion (1003) when asked for, in its encoding (SGR, UTF-8 or legacy X10).
+/// - Ctrl held over a hyperlink (OSC 8) or a plain http(s) URL underlines it; Ctrl+click returns its target for the
+///   app to open (the click is not forwarded).
+pub fn handle_mouse(ui: &Ui, pane: &Pane, rect: Rect, resp: &egui::Response) -> Option<String> {
     let (cw, ch) = cell_size(ui);
     let origin = rect.min + vec2(4.0, 2.0);
     let point_at = |p: egui::Pos2, display_offset: usize| -> (Point, Side) {
@@ -431,62 +460,177 @@ pub fn handle_mouse(ui: &Ui, pane: &Pane, rect: Rect, resp: &egui::Response) {
         let side = if fx.fract() < 0.5 { Side::Left } else { Side::Right };
         (Point::new(Line(row - display_offset as i32), Column(col)), side)
     };
+    let mods = ui.input(|i| i.modifiers);
+    let track_id = egui::Id::unique(("mouse-track", pane.id));
+    let before: MouseTrack = ui.data(|d| d.get_temp(track_id)).unwrap_or_default();
+    let mut track = before;
 
     let mut term = pane.term.lock().unwrap();
     let off = term.grid().display_offset();
-    if resp.triple_clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            let (pt, side) = point_at(p, off);
-            term.selection = Some(Selection::new(SelectionType::Lines, pt, side));
-        }
-    } else if resp.double_clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            let (pt, side) = point_at(p, off);
-            term.selection = Some(Selection::new(SelectionType::Semantic, pt, side));
-        }
-    } else if resp.drag_started_by(PointerButton::Primary) {
-        // Anchor where the button went down: egui reports a drag only after the pointer has moved a few pixels,
-        // so a quick drag would otherwise miss the first character.
-        if let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
-            let (pt, side) = point_at(p, off);
-            term.selection = Some(Selection::new(SelectionType::Simple, pt, side));
-        }
-    } else if resp.dragged_by(PointerButton::Primary) {
-        if let (Some(p), Some(sel)) = (resp.interact_pointer_pos(), term.selection.as_mut()) {
-            let (pt, side) = point_at(p, off);
-            sel.update(pt, side);
-        }
-    } else if resp.clicked() {
-        term.selection = None;
+    let mode = *term.mode();
+    let reporting = reports_clicks(mode, off, false);
+
+    // Mouse reporting: raw button / motion events of this frame, in order.
+    let mut report = Vec::new();
+    if reporting {
+        let hovered = resp.hovered();
+        ui.input(|i| {
+            for ev in &i.events {
+                match *ev {
+                    egui::Event::PointerButton { pos, button, pressed, modifiers } => {
+                        let b = match button {
+                            PointerButton::Primary => 0u8,
+                            PointerButton::Middle => 1,
+                            PointerButton::Secondary => 2,
+                            _ => continue,
+                        };
+                        let cell = point_at(pos, 0).0;
+                        let (col, row) = (cell.column.0, cell.line.0.max(0) as usize);
+                        if pressed {
+                            if !hovered || !rect.contains(pos) || !reports_clicks(mode, off, modifiers.shift) {
+                                continue;
+                            }
+                            // Ctrl+click on a link opens it (below) instead of going to the program.
+                            if b == 0 && modifiers.ctrl && link_at(&term, point_at(pos, off).0).is_some() {
+                                continue;
+                            }
+                            track.held |= 1 << b;
+                            track.last = Some((col, row));
+                            term.selection = None;
+                        } else if track.held & (1 << b) != 0 {
+                            track.held &= !(1 << b);
+                        } else {
+                            continue;
+                        }
+                        report.extend(mouse_report(mode, b | mod_bits(modifiers), pressed, col, row).unwrap_or_default());
+                    }
+                    egui::Event::PointerMoved(pos) => {
+                        let cell = point_at(pos, 0).0;
+                        let (col, row) = (cell.column.0, cell.line.0.max(0) as usize);
+                        let code = if track.held != 0 && mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                            32 + track.held.trailing_zeros() as u8
+                        } else if track.held == 0 && mode.contains(TermMode::MOUSE_MOTION) && hovered && rect.contains(pos) {
+                            32 + 3 // motion with no button
+                        } else {
+                            continue;
+                        };
+                        if track.last != Some((col, row)) {
+                            track.last = Some((col, row));
+                            report.extend(mouse_report(mode, code | mod_bits(i.modifiers), true, col, row).unwrap_or_default());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    } else {
+        track.held = 0;
     }
 
-    // Copy on select: when a drag ends, or a word/line is picked by double/triple click.
-    if resp.drag_stopped_by(PointerButton::Primary) || resp.double_clicked() || resp.triple_clicked() {
-        if let Some(s) = term.selection_to_string().filter(|s| !s.is_empty()) {
-            let pos = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
-            copy_with_feedback(ui, pane, s, pos);
+    // Scuttle's own selection: always without reporting; with it, only for a Shift gesture.
+    let own = !reporting || (track.held == 0 && (mods.shift || track.selecting));
+    let mut paste_clipboard = false;
+    if own {
+        if resp.triple_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (pt, side) = point_at(p, off);
+                term.selection = Some(Selection::new(SelectionType::Lines, pt, side));
+            }
+        } else if resp.double_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (pt, side) = point_at(p, off);
+                term.selection = Some(Selection::new(SelectionType::Semantic, pt, side));
+            }
+        } else if resp.drag_started_by(PointerButton::Primary) {
+            // Anchor where the button went down: egui reports a drag only after the pointer has moved a few pixels,
+            // so a quick drag would otherwise miss the first character.
+            if let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
+                let (pt, side) = point_at(p, off);
+                term.selection = Some(Selection::new(SelectionType::Simple, pt, side));
+            }
+            track.selecting = reporting;
+        } else if resp.dragged_by(PointerButton::Primary) {
+            if let (Some(p), Some(sel)) = (resp.interact_pointer_pos(), term.selection.as_mut()) {
+                let (pt, side) = point_at(p, off);
+                sel.update(pt, side);
+            }
+        } else if resp.clicked() {
+            term.selection = None;
+        }
+
+        // Copy on select: when a drag ends, or a word/line is picked by double/triple click.
+        if resp.drag_stopped_by(PointerButton::Primary) || resp.double_clicked() || resp.triple_clicked() {
+            if let Some(s) = term.selection_to_string().filter(|s| !s.is_empty()) {
+                let pos = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+                copy_with_feedback(ui, pane, s, pos);
+            }
+        }
+
+        // Right-click pastes the clipboard (and drops the selection, like Windows Terminal).
+        if resp.secondary_clicked() {
+            term.selection = None;
+            paste_clipboard = true;
+        }
+    }
+    if resp.drag_stopped() || !resp.is_pointer_button_down_on() {
+        track.selecting = false;
+    }
+
+    // Links: only looked up while Ctrl is held over the pane (one cell's link, or one line's text).
+    let mut open = None;
+    if mods.ctrl && resp.hovered() {
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)) {
+            if let Some(link) = link_at(&term, point_at(pos, off).0) {
+                let painter = ui.painter().with_clip_rect(rect);
+                let stroke = Stroke::new(1.0, Color32::from_rgb(120, 165, 245));
+                for &(line, c0, c1) in &link.spans {
+                    let row = line + off as i32;
+                    let y = (origin.y + (row + 1) as f32 * ch).round() - 1.5;
+                    painter.line_segment([pos2((origin.x + c0 as f32 * cw).round(), y), pos2((origin.x + c1 as f32 * cw).round(), y)], stroke);
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if resp.clicked_by(PointerButton::Primary) {
+                    open = Some(link.target);
+                }
+            }
         }
     }
 
-    // Right-click pastes the clipboard (and drops the selection, like Windows Terminal).
-    if resp.secondary_clicked() {
-        let bracketed = term.mode().contains(TermMode::BRACKETED_PASTE);
-        term.selection = None;
-        drop(term);
+    // Wheel: whole lines; the remainder carries over so small touchpad deltas still add up.
+    let mut wheel = Vec::new();
+    if resp.hovered() {
+        let lines = wheel_lines(ui, resp.id.with("scroll_acc"), ch, pane.rows as f32);
+        if let (true, Some(pos)) = (lines != 0, ui.input(|i| i.pointer.hover_pos())) {
+            wheel = wheel_bytes(mode, lines, point_at(pos, 0).0);
+            if wheel.is_empty() {
+                term.scroll_display(Scroll::Delta(lines));
+            }
+        }
+    }
+    let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
+    drop(term);
+    if track != before {
+        ui.data_mut(|d| d.insert_temp(track_id, track));
+    }
+
+    if !report.is_empty() {
+        pane.write(&report);
+    }
+    if paste_clipboard {
         if let Some(text) = clipboard_text() {
             paste(pane, &text, bracketed);
         }
-        return;
     }
+    if !wheel.is_empty() {
+        pane.write(&wheel);
+    }
+    open
+}
 
-    if !resp.hovered() {
-        return;
-    }
-    // Whole lines from the wheel; the remainder carries over so small touchpad deltas still add up.
-    let acc_id = resp.id.with("scroll_acc");
+/// Whole wheel lines this frame (positive = up), accumulating fractions under `acc_id`.
+fn wheel_lines(ui: &Ui, acc_id: egui::Id, ch: f32, rows: f32) -> i32 {
     // Raw wheel events (egui's smoothed delta trickles in over frames). A notch is one Line unit;
     // three terminal lines per notch, like Windows' default.
-    let rows = pane.rows as f32;
     let delta: f32 = ui.input(|i| {
         i.events.iter().map(|e| match e {
             egui::Event::MouseWheel { unit, delta, .. } => match unit {
@@ -497,20 +641,133 @@ pub fn handle_mouse(ui: &Ui, pane: &Pane, rect: Rect, resp: &egui::Response) {
             _ => 0.0,
         }).sum()
     });
+    if delta == 0.0 {
+        return 0;
+    }
     let acc = ui.data(|d| d.get_temp::<f32>(acc_id).unwrap_or(0.0)) + delta;
     let lines = acc.trunc() as i32;
     ui.data_mut(|d| d.insert_temp(acc_id, acc - lines as f32));
-    if lines == 0 {
-        return;
+    lines
+}
+
+/// Whether pointer input goes to the program (it enabled mouse reporting, the view shows the live screen and
+/// Shift isn't held) rather than to Scuttle's own selection / paste. Shift always bypasses, as in other terminals.
+fn reports_clicks(mode: TermMode, display_offset: usize, shift: bool) -> bool {
+    mode.intersects(TermMode::MOUSE_MODE) && display_offset == 0 && !shift
+}
+
+/// Modifier bits of a mouse report: Shift 4, Alt 8, Ctrl 16.
+fn mod_bits(m: Modifiers) -> u8 {
+    4 * m.shift as u8 + 8 * m.alt as u8 + 16 * m.ctrl as u8
+}
+
+/// One mouse report. `code`: button (0 left, 1 middle, 2 right, 64/65 wheel up/down) plus modifier bits, plus 32
+/// for motion; `col`/`row` are 0-based cells. SGR (1006) says press `M` / release `m` with the button; the legacy
+/// X10 form reports every release as button 3 and can't express positions past 223 (UTF-8 mode 1005: 2015).
+fn mouse_report(mode: TermMode, code: u8, pressed: bool, col: usize, row: usize) -> Option<Vec<u8>> {
+    let (x, y) = (col + 1, row + 1);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return Some(format!("\x1b[<{code};{x};{y}{}", if pressed { 'M' } else { 'm' }).into_bytes());
     }
-    let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else { return };
-    let bytes = wheel_bytes(*term.mode(), lines, point_at(pos, 0).0);
-    if bytes.is_empty() {
-        term.scroll_display(Scroll::Delta(lines));
-    } else {
-        drop(term);
-        pane.write(&bytes);
+    let code = if pressed { code } else { (code & !0b11) | 3 };
+    let mut out = vec![0x1b, b'[', b'M', 32 + code];
+    for v in [x, y] {
+        if mode.contains(TermMode::UTF8_MOUSE) {
+            let c = char::from_u32(32 + v as u32).filter(|_| v <= 2015)?;
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        } else if v <= 223 {
+            out.push(32 + v as u8);
+        } else {
+            return None;
+        }
     }
+    Some(out)
+}
+
+/// A link on screen: its target and where it is drawn, as (grid line, first column, end column) per row.
+struct Link {
+    target: String,
+    spans: Vec<(i32, usize, usize)>,
+}
+
+/// The link at grid point `at`: an OSC 8 hyperlink on that cell, else a plain http(s) URL in the text of its
+/// (soft-wrapped) line. Only visible rows are looked at; called for the pointer's cell while Ctrl is held.
+fn link_at<L>(term: &alacritty_terminal::term::Term<L>, mut at: Point) -> Option<Link> {
+    let grid = term.grid();
+    let cols = grid.columns();
+    let off = grid.display_offset() as i32;
+    let (top, bottom) = (-off, grid.screen_lines() as i32 - 1 - off);
+    if cols == 0 || at.line.0 < top || at.line.0 > bottom {
+        return None;
+    }
+    if grid[at].flags.contains(Flags::WIDE_CHAR_SPACER) && at.column.0 > 0 {
+        at.column = Column(at.column.0 - 1);
+    }
+    if let Some(h) = grid[at].hyperlink() {
+        // The same link id on neighbouring rows is the same link (wrapped, or a program's own line breaks).
+        let span = |line: i32| -> Option<(i32, usize, usize)> {
+            let row = &grid[Line(line)];
+            let mut found = None;
+            for c in 0..cols {
+                if row[Column(c)].hyperlink().is_some_and(|x| x.id() == h.id()) {
+                    found = Some((found.map_or(c, |(f, _)| f), c));
+                }
+            }
+            found.map(|(f, l)| (line, f, l + 1))
+        };
+        let mut spans = vec![span(at.line.0)?];
+        let mut l = at.line.0;
+        while l > top {
+            l -= 1;
+            let Some(s) = span(l) else { break };
+            spans.push(s);
+        }
+        let mut l = at.line.0;
+        while l < bottom {
+            l += 1;
+            let Some(s) = span(l) else { break };
+            spans.push(s);
+        }
+        return Some(Link { target: h.uri().to_string(), spans });
+    }
+
+    // Plain URL: the logical line through the pointer (rows joined where the terminal wrapped them).
+    let wrapped = |line: i32| grid[Line(line)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+    let mut first = at.line.0;
+    while first > top && wrapped(first - 1) {
+        first -= 1;
+    }
+    let mut last = at.line.0;
+    while last < bottom && wrapped(last) {
+        last += 1;
+    }
+    let mut chars = Vec::new();
+    let mut cells = Vec::new();
+    let mut idx = None;
+    for line in first..=last {
+        let row = &grid[Line(line)];
+        for c in 0..cols {
+            let cell = &row[Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            if line == at.line.0 && c == at.column.0 {
+                idx = Some(chars.len());
+            }
+            chars.push(cell.c);
+            cells.push((line, c, if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 }));
+        }
+    }
+    let r = crate::links::url_at(&chars, idx?)?;
+    let mut spans: Vec<(i32, usize, usize)> = Vec::new();
+    for &(line, c, w) in &cells[r.clone()] {
+        match spans.last_mut() {
+            Some(s) if s.0 == line => s.2 = c + w,
+            _ => spans.push((line, c, c + w)),
+        }
+    }
+    Some(Link { target: chars[r].iter().collect(), spans })
 }
 
 /// What a wheel turn of `lines` (positive = up) sends to the program, if anything.
@@ -521,14 +778,7 @@ fn wheel_bytes(mode: TermMode, lines: i32, at: Point) -> Vec<u8> {
     let n = lines.unsigned_abs().min(30) as usize;
     if mode.intersects(TermMode::MOUSE_MODE) {
         let button = if lines > 0 { 64 } else { 65 };
-        let (col, row) = (at.column.0 + 1, at.line.0.max(0) as usize + 1);
-        let one = if mode.contains(TermMode::SGR_MOUSE) {
-            format!("\x1b[<{button};{col};{row}M").into_bytes()
-        } else {
-            let enc = |v: usize| (32 + v).min(255) as u8;
-            vec![0x1b, b'[', b'M', enc(button), enc(col), enc(row)]
-        };
-        one.repeat(n)
+        mouse_report(mode, button, true, at.column.0, at.line.0.max(0) as usize).unwrap_or_default().repeat(n)
     } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
         let key: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
             (true, true) => b"\x1bOA",
@@ -570,5 +820,60 @@ mod tests {
         assert_eq!(wheel_bytes(sgr, 1, at), b"\x1b[<64;10;5M");
         assert_eq!(wheel_bytes(sgr, -2, at), b"\x1b[<65;10;5M\x1b[<65;10;5M");
         assert_eq!(wheel_bytes(TermMode::MOUSE_DRAG, 1, at), vec![0x1b, b'[', b'M', 96, 42, 37]);
+    }
+
+    #[test]
+    fn clicks_are_encoded_for_the_program() {
+        let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        // SGR: 1-based cell, M = press, m = release with the same button.
+        assert_eq!(mouse_report(sgr, 0, true, 9, 4).unwrap(), b"\x1b[<0;10;5M");
+        assert_eq!(mouse_report(sgr, 0, false, 9, 4).unwrap(), b"\x1b[<0;10;5m");
+        assert_eq!(mouse_report(sgr, 1, true, 0, 0).unwrap(), b"\x1b[<1;1;1M");
+        assert_eq!(mouse_report(sgr, 2, false, 0, 0).unwrap(), b"\x1b[<2;1;1m");
+        // Drag with the left button (motion bit), hover motion with no button (35); far positions are fine.
+        assert_eq!(mouse_report(sgr, 32, true, 300, 100).unwrap(), b"\x1b[<32;301;101M");
+        assert_eq!(mouse_report(sgr, 35, true, 2, 3).unwrap(), b"\x1b[<35;3;4M");
+        // Legacy X10: 32 + button, 32 + 1-based col/row; every release is button 3.
+        let x10 = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(mouse_report(x10, 0, true, 9, 4).unwrap(), vec![0x1b, b'[', b'M', 32, 42, 37]);
+        assert_eq!(mouse_report(x10, 2, false, 9, 4).unwrap(), vec![0x1b, b'[', b'M', 35, 42, 37]);
+        assert_eq!(mouse_report(x10, 32, true, 0, 0).unwrap(), vec![0x1b, b'[', b'M', 64, 33, 33]);
+        // Ctrl survives the release code: 16 + 3.
+        assert_eq!(mouse_report(x10, 16, false, 0, 0).unwrap(), vec![0x1b, b'[', b'M', 32 + 19, 33, 33]);
+        // Positions past 223 can't be expressed in X10; UTF-8 mode encodes them as characters.
+        assert_eq!(mouse_report(x10, 0, true, 223, 0), None);
+        assert_eq!(mouse_report(x10, 0, true, 222, 0).unwrap(), vec![0x1b, b'[', b'M', 32, 255, 33]);
+        let utf8 = x10 | TermMode::UTF8_MOUSE;
+        let mut want = vec![0x1b, b'[', b'M', 32];
+        want.extend("\u{120}".as_bytes()); // 32 + 256
+        want.push(33);
+        assert_eq!(mouse_report(utf8, 0, true, 255, 0).unwrap(), want);
+    }
+
+    #[test]
+    fn modifier_bits() {
+        assert_eq!(mod_bits(Modifiers::NONE), 0);
+        assert_eq!(mod_bits(Modifiers::SHIFT), 4);
+        assert_eq!(mod_bits(Modifiers::ALT), 8);
+        assert_eq!(mod_bits(Modifiers::CTRL), 16);
+        assert_eq!(mod_bits(Modifiers::CTRL | Modifiers::ALT), 24);
+        let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        assert_eq!(mouse_report(sgr, 0 | mod_bits(Modifiers::CTRL), true, 0, 0).unwrap(), b"\x1b[<16;1;1M");
+        assert_eq!(mouse_report(sgr, 32 + 2 | mod_bits(Modifiers::ALT), true, 0, 0).unwrap(), b"\x1b[<42;1;1M");
+    }
+
+    #[test]
+    fn shift_and_scrollback_bypass_reporting() {
+        let shell = TermMode::default();
+        let claude = TermMode::ALT_SCREEN | TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE;
+        // No reporting: our own selection.
+        assert!(!reports_clicks(shell, 0, false));
+        // Every reporting mode (1000 / 1002 / 1003) takes clicks.
+        assert!(reports_clicks(claude, 0, false));
+        assert!(reports_clicks(TermMode::MOUSE_REPORT_CLICK, 0, false));
+        assert!(reports_clicks(TermMode::MOUSE_DRAG, 0, false));
+        // Shift bypasses; so does looking at scrollback.
+        assert!(!reports_clicks(claude, 0, true));
+        assert!(!reports_clicks(TermMode::MOUSE_REPORT_CLICK, 5, false));
     }
 }

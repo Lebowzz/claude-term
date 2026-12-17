@@ -549,6 +549,50 @@ impl App {
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
     }
 
+    /// Open a link Ctrl+clicked in pane `pane`: web and mailto links in the default browser / mail app, .md and
+    /// .html files in our viewer, other existing files in their default app. Other schemes are refused.
+    /// In dev mode nothing external is launched: the open is logged to `<SCUTTLE_HOME>/dev-open.log` instead.
+    fn open_link(&mut self, pane: PaneId, link: &str) {
+        let dev = self.dev;
+        let dev_log = move |what: &str| {
+            if dev {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::proto::base_dir().join("dev-open.log")) {
+                    let _ = writeln!(f, "{what}");
+                }
+            }
+        };
+        let notice = |text: String| Notice { attention: false, at: Instant::now(), pane, text: trunc(&text, 160), doc: false };
+        match crate::links::classify(link, self.pane_cwd.get(&pane).map(String::as_str)) {
+            crate::links::Target::Web(url) => {
+                if dev {
+                    dev_log(&format!("web {url}"));
+                } else {
+                    self.ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            crate::links::Target::File(path) => {
+                if docview::is_doc(&path) && path.is_file() {
+                    dev_log(&format!("doc {}", path.display()));
+                    self.open_doc(pane, path);
+                } else if path.exists() {
+                    if dev {
+                        dev_log(&format!("file {}", path.display()));
+                    } else {
+                        docview::open_external(&path);
+                    }
+                } else {
+                    dev_log(&format!("missing {}", path.display()));
+                    self.notices.push_back(notice(format!("can't open {}: no such file", path.display())));
+                }
+            }
+            crate::links::Target::Refused => {
+                dev_log(&format!("refused {link}"));
+                self.notices.push_back(notice(format!("not opening {link}: only web, mailto and file links open")));
+            }
+        }
+    }
+
     /// Show a markdown / HTML file beside `near` (or bring it forward if it is already open).
     fn open_doc(&mut self, near: PaneId, path: std::path::PathBuf) {
         self.doc_opened(&path);
@@ -1149,26 +1193,41 @@ impl App {
                     t.zoom = if t.zoom.is_some() { None } else { Some(t.focused) };
                 }
             }
-            // mouse <move|down|up|rdown|rup|wheelup|wheeldown>[,...] <x> <y>: synthetic pointer input in points (window inactive and
-            // off-screen in dev mode, so real mouse messages are cancelled by Windows' leave tracking).
+            // mouse <move|down|up|rdown|rup|mdown|mup|wheelup|wheeldown>[,...] <x> <y> [ctrl+shift+alt]: synthetic pointer
+            // input in points (window inactive and off-screen in dev mode, so real mouse messages are cancelled by
+            // Windows' leave tracking). The modifiers stay held until the next `mouse` command.
             "mouse" => {
                 let (Some(action), Some(x), Some(y)) = (args.first(), args.get(1).and_then(|v| v.parse::<f32>().ok()), args.get(2).and_then(|v| v.parse::<f32>().ok())) else { return };
                 let pos = egui::pos2(x, y);
-                let button = |button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+                let mut modifiers = Modifiers::NONE;
+                for m in args.get(3).map(String::as_str).unwrap_or("").split('+') {
+                    match m {
+                        "ctrl" => modifiers = modifiers | Modifiers::CTRL | Modifiers::COMMAND,
+                        "shift" => modifiers = modifiers | Modifiers::SHIFT,
+                        "alt" => modifiers = modifiers | Modifiers::ALT,
+                        _ => {}
+                    }
+                }
+                let button = |button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
                 // Comma-separated actions play on consecutive frames (e.g. down,up,down,up = double click).
-                for action in action.split(',') {
+                for (n, action) in action.split(',').enumerate() {
                     let mut batch = vec![egui::Event::PointerMoved(pos)];
+                    if n == 0 {
+                        batch.insert(0, egui::Event::ModifiersChanged(modifiers));
+                    }
                     match action {
                         "down" => batch.push(button(egui::PointerButton::Primary, true)),
                         "up" => batch.push(button(egui::PointerButton::Primary, false)),
                         "rdown" => batch.push(button(egui::PointerButton::Secondary, true)),
                         "rup" => batch.push(button(egui::PointerButton::Secondary, false)),
+                        "mdown" => batch.push(button(egui::PointerButton::Middle, true)),
+                        "mup" => batch.push(button(egui::PointerButton::Middle, false)),
                         "wheelup" | "wheeldown" => batch.push(egui::Event::MouseWheel {
                             unit: egui::MouseWheelUnit::Line,
                             delta: egui::vec2(0.0, if action == "wheelup" { 1.0 } else { -1.0 }),
                             phase: egui::TouchPhase::Move,
                             source: egui::MouseWheelSource::Wheel,
-                            modifiers: Modifiers::NONE,
+                            modifiers,
                         }),
                         _ => {}
                     }
@@ -1473,6 +1532,8 @@ impl App {
                     ("Alt+Arrows", "Move between panes"),
                     ("Ctrl+C / Ctrl+V", "Copy selection (else interrupt) / paste"),
                     ("Select / right-click", "Selecting copies; right-click pastes"),
+                    ("Ctrl+click", "Open a link or file (hold Ctrl to see links)"),
+                    ("Shift+drag / Shift+right-click", "Select / paste in apps that take the mouse (Claude Code)"),
                     ("scut open FILE", "View a .md / .html file (or drop it on the window)"),
                     ("📄 on a Claude pane", "Pick a .md / .html file Claude wrote in that chat"),
                     ("Ctrl + / −", "Zoom"),
@@ -2398,6 +2459,7 @@ impl eframe::App for App {
         let t = ui.input(|i| i.time);
         let agent_states: HashMap<PaneId, AgentState> = self.panes.keys().filter_map(|id| self.pane_state(*id).map(|s| (*id, s))).collect();
         let frame = egui::Frame::new().fill(view::BG);
+        let mut open_links = Vec::new();
         let docs_out = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             if let Some(e) = &self.error {
                 ui.colored_label(Color32::LIGHT_RED, e);
@@ -2458,7 +2520,9 @@ impl eframe::App for App {
                         pk.chip = c.rect; // follow the pane when the layout changes
                     }
                 }
-                view::handle_mouse(ui, pane, r, &resp);
+                if let Some(link) = view::handle_mouse(ui, pane, r, &resp) {
+                    open_links.push((id, link));
+                }
                 if focused && !notes_focus {
                     ui.memory_mut(|m| m.request_focus(egui::Id::new(("pane", id))));
                     view::handle_keyboard(ui, pane);
@@ -2475,6 +2539,9 @@ impl eframe::App for App {
         });
         for (id, a) in docs_out.inner {
             self.doc_action(id, a);
+        }
+        for (id, link) in open_links {
+            self.open_link(id, &link);
         }
         for id in std::mem::take(&mut self.pending_close) {
             self.close_pane(id);
