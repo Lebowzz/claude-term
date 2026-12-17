@@ -112,6 +112,8 @@ impl Branch {
 
 #[derive(Clone, Debug, Default)]
 pub struct GitState {
+    /// The directory this state was fetched for.
+    pub dir: String,
     /// Repository root; `None` when the directory is not inside a git repository.
     pub root: Option<String>,
     /// Checked-out branch; empty when HEAD is detached.
@@ -561,6 +563,7 @@ impl Poller {
             n => format!("{n}{} branches ·", if more { "+" } else { "" }),
         };
         self.state = Arc::new(GitState {
+            dir: dir.to_string(),
             root: Some(root),
             branch: if detached { String::new() } else { branch },
             head: head.chars().take(7).collect(),
@@ -630,9 +633,18 @@ impl Watcher {
                 loop {
                     let d = dir.lock().unwrap().clone();
                     // Only a change is sent (and repainted); an idle repo costs three small git calls per poll.
-                    if !d.is_empty() && visible.load(Ordering::Relaxed) && poller.poll(&d) {
-                        let _ = tx.send(poller.state.clone());
-                        ctx.request_repaint();
+                    // Moving to another directory of the same repo is a change too: the notes panel waits until
+                    // the state is for the directory it is showing.
+                    if !d.is_empty() && visible.load(Ordering::Relaxed) {
+                        let changed = poller.poll(&d);
+                        let moved = poller.state.dir != d;
+                        if moved {
+                            Arc::make_mut(&mut poller.state).dir = d.clone();
+                        }
+                        if changed || moved {
+                            let _ = tx.send(poller.state.clone());
+                            ctx.request_repaint();
+                        }
                     }
                     // poll quickly right after the directory changes, then every few seconds
                     let wait = if d != last_dir { 300 } else { 3000 };

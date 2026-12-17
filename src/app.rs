@@ -17,6 +17,7 @@ use crate::client::Client;
 use crate::integration::Integration;
 use crate::layout::{self, Dir, Node, PaneId};
 use crate::mascot::{self, state_color, state_label};
+use crate::notes::{self, Notes};
 use crate::terminal::Pane;
 use crate::update;
 use crate::view;
@@ -94,6 +95,8 @@ pub struct App {
     last_ws_at: Instant,
     quit_armed: Option<Instant>,
     git: gitview::Watcher,
+    /// Per-project notes under the git graph.
+    notes: Notes,
     sys: sysstats::Sampler,
     /// Last reported working directory of each shell (written by the shell prompt hook).
     pane_cwd: HashMap<PaneId, String>,
@@ -195,6 +198,7 @@ impl App {
             last_ws_at: Instant::now(),
             quit_armed: None,
             git: gitview::Watcher::start(cc.egui_ctx.clone()),
+            notes: Notes::new(),
             sys: sysstats::Sampler::new(),
             pane_cwd: HashMap::new(),
             show_overview: true,
@@ -1077,7 +1081,7 @@ impl App {
                     }
                 }
             }
-            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" if self.dev => self.dev_cmd(parent, cmd, &args),
+            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" if self.dev => self.dev_cmd(parent, cmd, &args),
             _ => {}
         }
     }
@@ -1183,6 +1187,41 @@ impl App {
                 self.dev_input.push_back(vec![key(true)]);
                 self.dev_input.push_back(vec![key(false)]);
                 self.ctx.request_repaint();
+            }
+            // type TEXT / paste TEXT / press KEY: synthetic keyboard input through egui, to whichever widget has focus
+            // (the terminal pane or the notes editor). KEY: enter, tab, shift-tab, esc, backspace, left, right, up, down, home, end.
+            "type" | "paste" => {
+                let text = args.join(" ");
+                self.dev_input.push_back(vec![if cmd == "type" { egui::Event::Text(text) } else { egui::Event::Paste(text) }]);
+                self.ctx.request_repaint();
+            }
+            "press" => {
+                let (key, modifiers) = match args.first().map(String::as_str) {
+                    Some("enter") => (Key::Enter, Modifiers::NONE),
+                    Some("tab") => (Key::Tab, Modifiers::NONE),
+                    Some("shift-tab") => (Key::Tab, Modifiers::SHIFT),
+                    Some("esc") => (Key::Escape, Modifiers::NONE),
+                    Some("backspace") => (Key::Backspace, Modifiers::NONE),
+                    Some("left") => (Key::ArrowLeft, Modifiers::NONE),
+                    Some("right") => (Key::ArrowRight, Modifiers::NONE),
+                    Some("up") => (Key::ArrowUp, Modifiers::NONE),
+                    Some("down") => (Key::ArrowDown, Modifiers::NONE),
+                    Some("home") => (Key::Home, Modifiers::NONE),
+                    Some("end") => (Key::End, Modifiers::NONE),
+                    _ => return,
+                };
+                let ev = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+                self.dev_input.push_back(vec![ev(true)]);
+                self.dev_input.push_back(vec![ev(false)]);
+                self.ctx.request_repaint();
+            }
+            // notes FILE: the notes' file path, whether the editor has focus, and the text.
+            "notes" => {
+                if let Some(file) = args.first() {
+                    let focus = self.ctx.memory(|m| m.has_focus(notes::edit_id()));
+                    let path = self.notes.path().map(|p| p.display().to_string()).unwrap_or_default();
+                    let _ = std::fs::write(file, format!("path={path}\nfocus={focus}\n---\n{}", self.notes.text()));
+                }
             }
             // doc <detach|dock|close>: act on the first document viewer (detached windows can't get synthetic clicks).
             "doc" => {
@@ -1613,6 +1652,13 @@ impl App {
         self.git.update();
         let dir = self.project_dir();
         self.git.set_dir(&dir);
+        // Notes follow the repository root (else the directory), once git has answered for this directory.
+        if self.git.state.dir == dir {
+            self.notes.set_project(self.git.state.root.as_deref().unwrap_or(&dir));
+        }
+        // Along the bottom; never more than leaves the agents and the git graph a usable share of the panel.
+        let max_notes = (ui.available_height() - 240.0).min(ui.available_height() * 0.5);
+        self.notes.show(ui, max_notes);
         let git_on = self.git.state.root.is_some();
         let avail = ui.available_height();
         let top_h = if git_on { (avail * 0.52).max(200.0).min(avail) } else { avail };
@@ -2190,6 +2236,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_workspace();
+        self.notes.flush();
         self.integ.cleanup();
         // Don't drop the panes here: closing a Windows pseudo-console can block forever while nobody
         // drains its output. The OS tears the shells down with the process. A watchdog guarantees
@@ -2313,6 +2360,10 @@ impl eframe::App for App {
         }
         self.last_waiting = n;
 
+        // Notes are saved a second after the last edit: make sure a frame comes then.
+        if let Some(left) = self.notes.tick() {
+            ctx.request_repaint_after(left);
+        }
         let animating = (self.show_overview && !self.sessions.is_empty()) || !self.feeds.is_empty() || self.panes.values().any(|p| p.claude != ClaudeState::None);
         ctx.request_repaint_after(Duration::from_millis(if animating { 33 } else { 150 }));
     }
@@ -2346,6 +2397,8 @@ impl eframe::App for App {
             let multi = rects.len() > 1;
             let waiting_panes: Vec<PaneId> = rects.iter().map(|(i, _)| *i).filter(|i| self.sessions.contains_key(i) || self.panes.contains_key(i)).filter(|i| agent_states.get(i) == Some(&AgentState::Waiting)).collect();
             let mut new_focus = None;
+            // While the notes editor has the keyboard, the terminal neither takes focus back nor reads keys.
+            let mut notes_focus = ui.memory(|m| m.has_focus(notes::edit_id()));
             let mut close_feeds = Vec::new();
             let mut doc_actions = Vec::new();
             for (id, r) in rects {
@@ -2362,6 +2415,7 @@ impl eframe::App for App {
                 let resp = ui.interact(r, egui::Id::new(("pane", id)), Sense::click_and_drag());
                 if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
                     new_focus = Some(id);
+                    notes_focus = false;
                 }
                 if let Some(feed) = self.feeds.get(&id) {
                     if Self::draw_feed(ui, r, feed, self.sessions.get(&feed.parent), focused, t) {
@@ -2373,7 +2427,8 @@ impl eframe::App for App {
                 let cols = ((r.width() - 8.0) / cw).floor() as usize;
                 let rows = ((r.height() - 4.0) / ch).floor() as usize;
                 pane.resize(cols, rows);
-                let corner = view::paint(ui, pane, r, focused, multi, waiting_panes.contains(&id));
+                // A hollow cursor while the notes have the keyboard shows where typing goes.
+                let corner = view::paint(ui, pane, r, focused && !notes_focus, multi, waiting_panes.contains(&id));
                 if let Some(s) = self.sessions.get(&id).filter(|s| !s.docs.is_empty()) {
                     let c = doc_chip(ui, pos2(corner - 6.0, r.top() + 4.0), egui::Align2::RIGHT_TOP, s.docs.len(), s.docs_unseen(), false, id);
                     if c.clicked() {
@@ -2384,7 +2439,7 @@ impl eframe::App for App {
                     }
                 }
                 view::handle_mouse(ui, pane, r, &resp);
-                if focused {
+                if focused && !notes_focus {
                     ui.memory_mut(|m| m.request_focus(egui::Id::new(("pane", id))));
                     view::handle_keyboard(ui, pane);
                 }

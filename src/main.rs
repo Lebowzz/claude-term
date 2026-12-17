@@ -13,6 +13,7 @@ mod glyphs;
 mod integration;
 mod layout;
 mod mascot;
+mod notes;
 mod proto;
 mod snapshot;
 mod sysstats;
