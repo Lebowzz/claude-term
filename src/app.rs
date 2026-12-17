@@ -1964,7 +1964,8 @@ impl App {
         let mut hovered = None;
         let font = FontId::proportional(11.5);
         let dark = Color32::from_rgb(22, 23, 26);
-        egui::ScrollArea::vertical().id_salt("git_branches").max_height(BH * 4.5).auto_shrink([false, true]).show(ui, |ui| {
+        // At most three names (the current branch first); the rest scroll, so the graph keeps the room.
+        egui::ScrollArea::vertical().id_salt("git_branches").max_height(BH * 3.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for i in 0..rows {
                 let b = if st.detached { i.checked_sub(1).map(|i| &st.branches[i]) } else { Some(&st.branches[i]) };
