@@ -30,6 +30,15 @@ struct Tab {
     zoom: Option<PaneId>,
 }
 
+/// What one pane contributes to the status strip under its tab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Seg {
+    /// A terminal with no Claude in it.
+    Shell,
+    Claude(AgentState),
+    Doc,
+}
+
 /// A read-only live window following one subagent.
 struct Feed {
     parent: PaneId,
@@ -842,6 +851,52 @@ impl App {
         }
     }
 
+    /// A pane's segment in its tab's status strip; None for subagent feeds.
+    fn strip_seg(&self, id: PaneId) -> Option<Seg> {
+        if self.docs.contains_key(&id) {
+            return Some(Seg::Doc);
+        }
+        if self.feeds.contains_key(&id) {
+            return None;
+        }
+        Some(self.pane_state(id).map_or(Seg::Shell, Seg::Claude))
+    }
+
+    /// Hover text of a tab's strip: one line per pane, in layout order. Built only while hovered.
+    fn strip_tooltip(&self, ui: &mut Ui, leaves: &[PaneId], zoom: Option<PaneId>) {
+        let mut feeds = 0;
+        for &id in leaves {
+            let Some(seg) = self.strip_seg(id) else {
+                feeds += 1;
+                continue;
+            };
+            let name = if let Some(d) = self.docs.get(&id) {
+                d.lock().unwrap().title()
+            } else if let Some(s) = self.sessions.get(&id) {
+                Self::session_title(s)
+            } else if let Some(p) = self.panes.get(&id) {
+                shell_name(&p.title(), &p.label)
+            } else {
+                continue;
+            };
+            let what = match seg {
+                Seg::Shell => "shell",
+                Seg::Doc => "document",
+                Seg::Claude(s) => state_label(s),
+            };
+            ui.horizontal(|ui| {
+                let (sw, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().rect_filled(sw, 2.0, seg_color(seg));
+                ui.label(name);
+                let tail = if zoom == Some(id) { format!("{what} · zoomed") } else { what.to_string() };
+                ui.label(RichText::new(tail).weak());
+            });
+        }
+        if feeds > 0 {
+            ui.label(RichText::new(format!("+ {feeds} subagent feed{}", if feeds == 1 { "" } else { "s" })).weak());
+        }
+    }
+
     fn jump_attention(&mut self) {
         let mut waiting: Vec<PaneId> =
             self.panes.keys().copied().filter(|id| self.pane_state(*id) == Some(AgentState::Waiting)).collect();
@@ -1288,25 +1343,28 @@ impl App {
         ui.horizontal(|ui| {
             let mut switch = None;
             let mut close_tab = None;
+            let mut leaves = Vec::new();
+            let mut segs = Vec::new();
             for (i, tab) in self.tabs.iter().enumerate() {
-                let mut leaves = Vec::new();
+                leaves.clear();
                 tab.root.leaves(&mut leaves);
-                let states: Vec<_> = leaves.iter().filter_map(|id| self.pane_state(*id)).collect();
-                let dot = if states.contains(&AgentState::Waiting) {
-                    Some(state_color(AgentState::Waiting))
-                } else if states.contains(&AgentState::Working) {
-                    Some(state_color(AgentState::Working))
-                } else if !states.is_empty() {
-                    Some(state_color(AgentState::Idle))
-                } else {
-                    None
-                };
-                let zoomed = if tab.zoom.is_some() { " ⤢" } else { "" };
-                let label = match dot {
-                    Some(c) => RichText::new(format!("● {}{zoomed}", tab.name)).color(c),
-                    None => RichText::new(format!("{}{zoomed}", tab.name)),
-                };
-                let r = ui.selectable_label(i == self.active, label);
+                tab_segments(&leaves, |id| self.strip_seg(id), &mut segs);
+                let strip = strip_visible(&segs);
+                let zoom = tab.zoom.filter(|z| leaves.contains(z));
+                let mut label = RichText::new(format!("{}{}", tab.name, if zoom.is_some() { " ⤢" } else { "" }));
+                // The strip shows every pane's state; the name itself only lights up when one needs you.
+                if needs_you(&segs) {
+                    label = label.color(state_color(AgentState::Waiting));
+                }
+                let min_w = if strip { segs.len() as f32 * (SEG_MIN + SEG_GAP) + 4.0 } else { 0.0 };
+                let mut r = ui.add(egui::Button::selectable(i == self.active, label).min_size(vec2(min_w, 0.0)));
+                if strip {
+                    // Drawn in the gap under the label, so the tab bar keeps its height.
+                    let bar = Rect::from_min_size(pos2(r.rect.left() + 2.0, r.rect.bottom() + 2.0), vec2(r.rect.width() - 4.0, 3.0));
+                    paint_strip(ui.painter(), bar, &segs, zoom);
+                    r = r.union(ui.interact(bar.expand(1.0), egui::Id::new(("tabstrip", i)), Sense::hover()));
+                    r = r.on_hover_ui(|ui| self.strip_tooltip(ui, &leaves, zoom));
+                }
                 if r.clicked() {
                     switch = Some(i);
                 }
@@ -2490,6 +2548,65 @@ impl eframe::App for App {
     }
 }
 
+/// The strip segments of a tab, in layout order. `seg` returns None for panes left out of the strip
+/// (subagent feeds: their state is already part of the parent pane's). Reuses `out` so no frame allocates.
+fn tab_segments(leaves: &[PaneId], seg: impl Fn(PaneId) -> Option<Seg>, out: &mut Vec<(PaneId, Seg)>) {
+    out.clear();
+    out.extend(leaves.iter().filter_map(|&id| seg(id).map(|s| (id, s))));
+}
+
+/// A tab holding one plain shell (or one document) gets no strip: there is nothing to tell.
+fn strip_visible(segs: &[(PaneId, Seg)]) -> bool {
+    segs.len() > 1 || matches!(segs.first(), Some((_, Seg::Claude(_))))
+}
+
+fn needs_you(segs: &[(PaneId, Seg)]) -> bool {
+    segs.iter().any(|(_, s)| *s == Seg::Claude(AgentState::Waiting))
+}
+
+/// A short name for a shell pane: its console title, or just the program when the title is the exe's path.
+fn shell_name(title: &str, label: &str) -> String {
+    let t = title.trim();
+    if t.is_empty() {
+        return label.to_string();
+    }
+    if t.contains(":\\") && !t.contains(' ') || t.to_ascii_lowercase().ends_with(".exe") {
+        let file = t.rsplit(['\\', '/']).next().unwrap_or(t);
+        return file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file).to_string();
+    }
+    trunc(t, 32)
+}
+
+fn seg_color(s: Seg) -> Color32 {
+    match s {
+        Seg::Shell => Color32::from_gray(105),
+        Seg::Doc => Color32::from_rgb(70, 76, 92),
+        Seg::Claude(st) => state_color(st),
+    }
+}
+
+const SEG_GAP: f32 = 2.0;
+const SEG_MIN: f32 = 6.0;
+
+/// Whole-pixel [left, right) of segment `k` of `n` in a strip spanning `left..left + width`.
+fn seg_span(left: f32, width: f32, n: usize, k: usize) -> (f32, f32) {
+    let w = (width - SEG_GAP * (n as f32 - 1.0)) / n as f32;
+    let x = left + k as f32 * (w + SEG_GAP);
+    (x.round(), (x + w).round())
+}
+
+/// One coloured segment per pane; in a zoomed tab the panes that are hidden are dimmed.
+fn paint_strip(p: &egui::Painter, bar: Rect, segs: &[(PaneId, Seg)], zoom: Option<PaneId>) {
+    for (k, (id, s)) in segs.iter().enumerate() {
+        let (x0, x1) = seg_span(bar.left(), bar.width(), segs.len(), k);
+        let mut c = seg_color(*s);
+        if zoom.is_some_and(|z| z != *id) {
+            c = c.gamma_multiply(0.35);
+        }
+        p.rect_filled(Rect::from_x_y_ranges(x0..=x1, bar.y_range()), 1.0, c);
+    }
+}
+
 /// Native Windows fonts when available: Segoe UI for the UI, Consolas for terminal text,
 /// Segoe UI Symbol as a glyph fallback (egui's bundled fonts lack many symbols).
 /// The "📄 N" chip that opens a chat's document picker; highlighted while some of them were never opened.
@@ -2635,6 +2752,69 @@ mod tests {
         assert_eq!(short_folder(p("C:\\work\\projector\\x.md"), "C:\\work\\proj"), "…\\work\\projector");
         assert_eq!(short_folder(p("C:\\Users\\me\\Desktop\\notes\\a.md"), ""), "…\\Desktop\\notes");
         assert_eq!(short_folder(p("C:\\a\\b.md"), ""), "C:\\a");
+    }
+
+    #[test]
+    fn strip_has_one_segment_per_pane_in_layout_order() {
+        // [1 | [2 over 3]] with a feed (100) in a side stack and a document (200) under pane 1.
+        let mut root = Node::Leaf(1);
+        root.split(1, 2, Dir::Horizontal, 0.5);
+        root.split(2, 3, Dir::Vertical, 0.5);
+        root.split_stack(3, 100, 0.7);
+        root.split_row(1, 200, 0.7);
+        let mut leaves = Vec::new();
+        root.leaves(&mut leaves);
+        let kind = |id: PaneId| match id {
+            1 => Some(Seg::Claude(AgentState::Working)),
+            2 => Some(Seg::Claude(AgentState::Waiting)),
+            3 => Some(Seg::Shell),
+            100 => None,
+            _ => Some(Seg::Doc),
+        };
+        let mut segs = vec![(9, Seg::Shell)]; // leftovers from the previous tab are cleared
+        tab_segments(&leaves, kind, &mut segs);
+        assert_eq!(
+            segs,
+            [(1, Seg::Claude(AgentState::Working)), (200, Seg::Doc), (2, Seg::Claude(AgentState::Waiting)), (3, Seg::Shell)]
+        );
+        assert!(strip_visible(&segs));
+        assert!(needs_you(&segs));
+        assert_eq!(seg_color(segs[0].1), state_color(AgentState::Working));
+        assert_eq!(seg_color(segs[2].1), state_color(AgentState::Waiting));
+        assert_ne!(seg_color(Seg::Shell), seg_color(Seg::Doc));
+    }
+
+    #[test]
+    fn lone_shell_gets_no_strip() {
+        assert!(!strip_visible(&[(1, Seg::Shell)]));
+        assert!(!strip_visible(&[(1, Seg::Doc)]));
+        assert!(!strip_visible(&[]));
+        assert!(strip_visible(&[(1, Seg::Claude(AgentState::Idle))]));
+        assert!(strip_visible(&[(1, Seg::Shell), (2, Seg::Shell)]));
+        assert!(!needs_you(&[(1, Seg::Claude(AgentState::Working)), (2, Seg::Shell)]));
+    }
+
+    #[test]
+    fn shell_names_drop_the_exe_path() {
+        assert_eq!(shell_name("C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.5\\pwsh.exe", "shell"), "pwsh");
+        assert_eq!(shell_name("C:\\WINDOWS\\system32\\cmd.exe", "shell"), "cmd");
+        assert_eq!(shell_name("C:\\work\\proj", "shell"), "proj");
+        assert_eq!(shell_name("vim notes.txt", "shell"), "vim notes.txt");
+        assert_eq!(shell_name("  ", "shell"), "shell");
+    }
+
+    #[test]
+    fn strip_segments_tile_the_bar_with_gaps() {
+        for n in 1..=6 {
+            let (left, width) = (10.3, 57.0);
+            let spans: Vec<_> = (0..n).map(|k| seg_span(left, width, n, k)).collect();
+            assert_eq!(spans[0].0, left.round());
+            assert_eq!(spans[n - 1].1, (left + width).round());
+            for w in spans.windows(2) {
+                assert!(w[0].1 < w[1].0, "segments overlap: {spans:?}");
+            }
+            assert!(spans.iter().all(|(a, b)| b > a));
+        }
     }
 
     #[test]
