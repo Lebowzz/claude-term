@@ -445,7 +445,9 @@ pub fn handle_mouse(ui: &Ui, pane: &Pane, rect: Rect, resp: &egui::Response) {
             term.selection = Some(Selection::new(SelectionType::Semantic, pt, side));
         }
     } else if resp.drag_started_by(PointerButton::Primary) {
-        if let Some(p) = resp.interact_pointer_pos() {
+        // Anchor where the button went down: egui reports a drag only after the pointer has moved a few pixels,
+        // so a quick drag would otherwise miss the first character.
+        if let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
             let (pt, side) = point_at(p, off);
             term.selection = Some(Selection::new(SelectionType::Simple, pt, side));
         }
