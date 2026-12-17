@@ -101,25 +101,60 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
 
 ## Shortcuts
 
+Browser-style by default. Because programs in the pane use some of the same keys (Ctrl+T is Claude Code's task
+list, Ctrl+W deletes a word in shells), **Ctrl+Shift+*key* gives the plain Ctrl+*key* to the program**:
+Ctrl+Shift+T sends Ctrl+T, Ctrl+Shift+W sends Ctrl+W, Ctrl+Shift+1…9 send Ctrl+1…9.
+
 | Keys | Action |
 |---|---|
-| Ctrl+Shift+T / N | New tab / new tab running Claude |
+| Ctrl+T | New tab |
+| Ctrl+Shift+N | New tab running Claude |
+| Ctrl+W | Close pane or feed (the tab with its last pane) |
+| Ctrl+1…8 / Ctrl+9 | Go to tab 1…8 / last tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+PgUp / PgDn | Previous / next tab |
 | Ctrl+Shift+D / E | Split side by side / stacked |
 | Ctrl+Shift+A | Split running Claude |
-| Ctrl+Shift+W | Close pane or feed |
 | Ctrl+Shift+Z | Zoom focused pane |
 | Ctrl+Shift+Q (twice) | Quit and end all sessions |
 | Ctrl+Shift+O | Toggle agents panel |
-| `⋯` / right-click the panel | Show or hide its parts |
 | Ctrl+Shift+F | Toggle automatic subagent feeds |
 | Ctrl+Shift+J | Jump to the agent that needs you |
-| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
-| Ctrl+PgUp / PgDn | Previous / next tab |
 | Alt+Arrows | Move between panes |
+| Ctrl+Shift+T / W / 1…9 | Send Ctrl+T / W / 1…9 to the program |
+| `⋯` / right-click the panel | Show or hide its parts |
 | Select with mouse / right-click | Copy (automatic) / paste |
 | Shift+drag / Shift+right-click | Select / paste in apps that use the mouse (Claude Code) |
 | Ctrl+click | Open a link or file |
 | Mouse wheel | Scroll back; in full-screen apps like Claude Code, scrolls the app |
+
+### Changing the shortcuts
+
+`?` (top right) > **Edit shortcuts** opens `%LOCALAPPDATA%\scuttle\keys.json`, created with every default the first
+time. Save it and the change applies within a few seconds, no restart. Each entry is `"keys": "action"`; keys you
+leave out keep their default, and deleting the file brings all defaults back. Problems (an unknown key or action,
+broken JSON) show up as a notice in the agents panel and that entry is ignored.
+
+```json
+{
+  "ctrl+t": "send",
+  "ctrl+shift+t": "new_tab",
+  "ctrl+w": null,
+  "ctrl+shift+w": "close",
+  "alt+1": "tab_1"
+}
+```
+
+This gives Ctrl+T and Ctrl+W back to the programs (`"send"` or `null`: the key goes to the program in the pane; a
+Ctrl+Shift key set to `send` arrives as the plain Ctrl key) and moves new tab / close to Ctrl+Shift+T / W (the old Scuttle keys).
+
+- **Keys:** `ctrl`, `shift`, `alt` joined with `+` to a letter, a digit, `f1`…`f12`, `tab`, `pageup`, `pagedown`,
+  `left`, `right`, `up`, `down`, `home`, `end`, `insert`, `delete`, `enter`, `space`, `backspace` or `esc`. A key
+  needs Ctrl or Alt (F-keys work alone); Ctrl+C / Ctrl+V / Ctrl+X stay copy and paste.
+- **Actions:** `new_tab`, `new_claude_tab`, `split_side_by_side`, `split_stacked`, `split_claude`, `close`,
+  `next_tab`, `prev_tab`, `tab_1` … `tab_9`, `last_tab`, `next_pane`, `prev_pane`, `toggle_panel`, `toggle_feeds`,
+  `jump_attention`, `zoom`, `quit_all`, `send`.
+- Entries whose name starts with `//` are comments.
 
 ## How the Claude integration works
 

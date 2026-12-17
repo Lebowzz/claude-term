@@ -341,13 +341,49 @@ fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
                 '[' => vec![0x1b],
                 '\\' => vec![0x1c],
                 ']' => vec![0x1d],
+                // xterm's legacy Ctrl+digit codes (Ctrl+2 = NUL … Ctrl+8 = DEL); Ctrl+1 / Ctrl+9 are the digit.
                 '2' | ' ' => vec![0],
+                '3'..='7' => vec![c as u8 - b'3' + 0x1b],
+                '8' => vec![0x7f],
+                '1' | '9' => vec![c as u8],
                 _ => return None,
             }
         }
         Key::Space if m.ctrl => vec![0],
         _ => return None,
     })
+}
+
+/// The bytes a key press sends to the program, as the terminal encodes it (None: the key sends nothing).
+/// Ctrl+Shift+<letter or digit> encodes like Ctrl+<letter or digit>.
+pub fn encode_key(key: Key, modifiers: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    if let Some(mut b) = key_bytes(key, modifiers, app_cursor) {
+        if modifiers.alt && !matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown) {
+            b.insert(0, 0x1b);
+        }
+        Some(b)
+    } else if modifiers.alt {
+        // Alt+<char> → ESC <char>
+        let n = key.name();
+        if n.len() != 1 {
+            return None;
+        }
+        let mut c = n.to_lowercase();
+        if modifiers.shift {
+            c = c.to_uppercase();
+        }
+        let mut b = vec![0x1b];
+        b.extend_from_slice(c.as_bytes());
+        Some(b)
+    } else {
+        None
+    }
+}
+
+/// Bytes for a key press in this pane (its cursor-key mode decides the arrows' encoding).
+pub fn pane_key_bytes(pane: &Pane, key: Key, modifiers: Modifiers) -> Option<Vec<u8>> {
+    let app_cursor = pane.term.lock().unwrap().mode().contains(TermMode::APP_CURSOR);
+    encode_key(key, modifiers, app_cursor)
 }
 
 /// Handle keyboard input for the focused pane.
@@ -376,23 +412,8 @@ pub fn handle_keyboard(ui: &Ui, pane: &Pane) {
                 if modifiers.ctrl && matches!(key, Key::C | Key::V | Key::X) {
                     continue;
                 }
-                if let Some(mut b) = key_bytes(key, modifiers, app_cursor) {
-                    if modifiers.alt && !matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown) {
-                        b.insert(0, 0x1b);
-                    }
+                if let Some(b) = encode_key(key, modifiers, app_cursor) {
                     pane.write(&b);
-                } else if modifiers.alt {
-                    // Alt+<char> → ESC <char>
-                    let n = key.name();
-                    if n.len() == 1 {
-                        let mut c = n.to_lowercase();
-                        if modifiers.shift {
-                            c = c.to_uppercase();
-                        }
-                        let mut b = vec![0x1b];
-                        b.extend_from_slice(c.as_bytes());
-                        pane.write(&b);
-                    }
                 }
             }
             egui::Event::Copy => {
@@ -795,6 +816,32 @@ fn wheel_bytes(mode: TermMode, lines: i32, at: Point) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_keys_and_their_shifted_pass_through_encode_alike() {
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let ctrl_shift = Modifiers { shift: true, ..ctrl };
+        for (key, bytes) in [
+            (Key::T, vec![0x14]),
+            (Key::W, vec![0x17]),
+            (Key::Num1, b"1".to_vec()),
+            (Key::Num2, vec![0]),
+            (Key::Num3, vec![0x1b]),
+            (Key::Num4, vec![0x1c]),
+            (Key::Num5, vec![0x1d]),
+            (Key::Num6, vec![0x1e]),
+            (Key::Num7, vec![0x1f]),
+            (Key::Num8, vec![0x7f]),
+            (Key::Num9, b"9".to_vec()),
+        ] {
+            assert_eq!(encode_key(key, ctrl, false), Some(bytes.clone()), "{key:?}");
+            assert_eq!(encode_key(key, ctrl_shift, false), Some(bytes), "shift {key:?}");
+        }
+        // Unchanged elsewhere: Alt prefixes ESC, arrows carry their modifiers, plain letters are text events.
+        assert_eq!(encode_key(Key::N, Modifiers::ALT, false), Some(b"\x1bn".to_vec()));
+        assert_eq!(encode_key(Key::ArrowLeft, Modifiers::ALT, false), Some(b"\x1b[1;3D".to_vec()));
+        assert_eq!(encode_key(Key::T, Modifiers::NONE, false), None);
+    }
 
     #[test]
     fn copied_pill_is_solid_then_fades_then_stops_repainting() {

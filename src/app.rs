@@ -16,6 +16,7 @@ use crate::claude::{self, ClaudeState, Detected};
 use crate::docview::{self, Doc, DocAction};
 use crate::client::Client;
 use crate::integration::Integration;
+use crate::keys::{self, Action as KeyAction, Chord, Keys};
 use crate::layout::{self, Dir, Node, PaneId};
 use crate::mascot::{self, state_color, state_label};
 use crate::notes::{self, Notes};
@@ -120,6 +121,10 @@ pub struct App {
     /// Dragged with the handle between them, saved with the workspace.
     git_split: f32,
     show_help: bool,
+    /// Keyboard shortcuts (defaults + keys.json, re-read when it changes).
+    keys: Keys,
+    /// Shortcut presses found this frame (kept to reuse its allocation).
+    key_hits: Vec<(Chord, KeyAction)>,
     last_title: String,
     last_waiting: usize,
     pending_close: Vec<PaneId>,
@@ -149,7 +154,6 @@ const FEED_BASE: u64 = 1 << 48;
 /// Ids of document viewers, above the feeds.
 const DOC_BASE: u64 = 1 << 49;
 
-const SHIFT_CTRL: Modifiers = Modifiers { ctrl: true, shift: true, ..Modifiers::NONE };
 
 fn fmt_dur(d: Duration) -> String {
     let s = d.as_secs();
@@ -194,6 +198,7 @@ impl App {
             }
             Err(e) => (None, Integration::attach(std::path::PathBuf::new()), Some(e)),
         };
+        let (keys, key_issues) = Keys::load(&crate::proto::base_dir());
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             tabs: Vec::new(),
@@ -224,6 +229,8 @@ impl App {
             auto_feed: true,
             git_split: 0.52,
             show_help: false,
+            keys,
+            key_hits: Vec::new(),
             last_title: String::new(),
             last_waiting: 0,
             pending_close: Vec::new(),
@@ -247,6 +254,7 @@ impl App {
         }
         app.error = err;
         app.attach_existing();
+        app.key_notices(key_issues);
         app
     }
 
@@ -959,51 +967,76 @@ impl App {
         }
     }
 
+    /// Problems found in keys.json, shown as notices.
+    fn key_notices(&mut self, issues: Vec<String>) {
+        let pane = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0);
+        for text in issues {
+            self.notices.push_back(Notice { attention: false, at: Instant::now(), pane, text: trunc(&text, 200), doc: false });
+        }
+        while self.notices.len() > 20 {
+            self.notices.pop_front();
+        }
+    }
+
+    /// Run the shortcuts pressed this frame (bindings from `keys`), before the terminal sees the keys.
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let mut act: Option<&'static str> = None;
+        // keys.json: a stat every couple of seconds while focused (dev windows are never focused), no parsing.
+        let focused = self.dev || ctx.input(|i| i.focused);
+        if let Some(issues) = self.keys.poll(focused) {
+            let mut issues = issues;
+            if issues.is_empty() {
+                issues.push(format!("Shortcuts reloaded from {}", self.keys.path().display()));
+            }
+            self.key_notices(issues);
+        }
+        // While the notes editor has the keyboard, keys meant for the program stay with the editor.
+        let notes_focus = ctx.memory(|m| m.has_focus(notes::edit_id()));
+        let mut hits = std::mem::take(&mut self.key_hits);
+        hits.clear();
+        let bindings = &self.keys.bindings;
         ctx.input_mut(|i| {
-            let table: [(Modifiers, Key, &'static str); 19] = [
-                // Ctrl+Shift+Tab before Ctrl+Tab so the shifted chord isn't taken as the plain one.
-                (SHIFT_CTRL, Key::Tab, "prev_tab"),
-                (Modifiers::CTRL, Key::Tab, "next_tab"),
-                (SHIFT_CTRL, Key::T, "tab"),
-                (SHIFT_CTRL, Key::N, "claude_tab"),
-                (SHIFT_CTRL, Key::D, "split_h"),
-                (SHIFT_CTRL, Key::E, "split_v"),
-                (SHIFT_CTRL, Key::A, "claude_split"),
-                (SHIFT_CTRL, Key::W, "close"),
-                (SHIFT_CTRL, Key::O, "overview"),
-                (SHIFT_CTRL, Key::F, "feeds"),
-                (SHIFT_CTRL, Key::J, "attention"),
-                (SHIFT_CTRL, Key::Z, "zoom"),
-                (SHIFT_CTRL, Key::Q, "quit_all"),
-                (Modifiers::CTRL, Key::PageDown, "next_tab"),
-                (Modifiers::CTRL, Key::PageUp, "prev_tab"),
-                (Modifiers::ALT, Key::ArrowRight, "next_pane"),
-                (Modifiers::ALT, Key::ArrowDown, "next_pane"),
-                (Modifiers::ALT, Key::ArrowLeft, "prev_pane"),
-                (Modifiers::ALT, Key::ArrowUp, "prev_pane"),
-            ];
-            for (m, k, name) in table {
-                if i.consume_key(m, k) {
-                    act = Some(name);
-                    return;
+            if !i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })) {
+                return;
+            }
+            let mut alt_send = false;
+            i.events.retain(|e| {
+                let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e else { return true };
+                match keys::lookup(bindings, *key, *physical_key, *modifiers) {
+                    Some((_, KeyAction::Send)) if notes_focus => true,
+                    Some(hit) => {
+                        alt_send |= hit.1 == KeyAction::Send && hit.0.alt && !hit.0.ctrl;
+                        hits.push(hit);
+                        false
+                    }
+                    None => true,
                 }
+            });
+            if alt_send {
+                // Alt+<char> also arrives as text: it was sent with the key already.
+                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
             }
         });
-        match act {
-            Some("tab") => self.new_tab(false),
-            Some("claude_tab") => self.new_tab(true),
-            Some("split_h") => self.split_focused(Dir::Horizontal, false),
-            Some("split_v") => self.split_focused(Dir::Vertical, false),
-            Some("claude_split") => self.split_focused(Dir::Horizontal, true),
-            Some("close") => {
+        for &(chord, action) in &hits {
+            self.run_key_action(ctx, chord, action);
+        }
+        self.key_hits = hits;
+    }
+
+    fn run_key_action(&mut self, ctx: &egui::Context, chord: Chord, action: KeyAction) {
+        let n = self.tabs.len();
+        match action {
+            KeyAction::NewTab => self.new_tab(false),
+            KeyAction::NewClaudeTab => self.new_tab(true),
+            KeyAction::SplitSideBySide => self.split_focused(Dir::Horizontal, false),
+            KeyAction::SplitStacked => self.split_focused(Dir::Vertical, false),
+            KeyAction::SplitClaude => self.split_focused(Dir::Horizontal, true),
+            KeyAction::Close => {
                 if let Some(t) = self.tabs.get(self.active) {
                     let f = t.focused;
                     self.close_pane(f);
                 }
             }
-            Some("quit_all") => {
+            KeyAction::QuitAll => {
                 if self.quit_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
                     if let Some(c) = &self.client {
                         c.shutdown_daemon();
@@ -1012,24 +1045,53 @@ impl App {
                 } else {
                     self.quit_armed = Some(Instant::now());
                     let pane = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0);
-                    self.notices.push_back(Notice { attention: false, at: Instant::now(), pane, text: "Press Ctrl+Shift+Q again to close ALL sessions and quit. (Just closing the window keeps them running.)".into(), doc: false });
+                    let text = format!("Press {} again to close ALL sessions and quit. (Just closing the window keeps them running.)", keys::chord_label(&chord));
+                    self.notices.push_back(Notice { attention: false, at: Instant::now(), pane, text, doc: false });
                 }
             }
-            Some("overview") => self.show_overview = !self.show_overview,
-            Some("feeds") => self.auto_feed = !self.auto_feed,
-            Some("attention") => self.jump_attention(),
-            Some("zoom") => {
+            KeyAction::TogglePanel => self.show_overview = !self.show_overview,
+            KeyAction::ToggleFeeds => self.auto_feed = !self.auto_feed,
+            KeyAction::JumpAttention => self.jump_attention(),
+            KeyAction::Zoom => {
                 if let Some(t) = self.tabs.get_mut(self.active) {
                     t.zoom = if t.zoom.is_some() { None } else { Some(t.focused) };
                 }
             }
-            Some("next_tab") if !self.tabs.is_empty() => self.active = (self.active + 1) % self.tabs.len(),
-            Some("prev_tab") if !self.tabs.is_empty() => {
-                self.active = (self.active + self.tabs.len() - 1) % self.tabs.len()
+            KeyAction::NextTab if n > 0 => self.active = (self.active + 1) % n,
+            KeyAction::PrevTab if n > 0 => self.active = (self.active + n - 1) % n,
+            // Like a browser: a tab number past the last tab does nothing.
+            KeyAction::Tab(k) if (k as usize) <= n => self.active = k as usize - 1,
+            KeyAction::LastTab if n > 0 => self.active = n - 1,
+            KeyAction::NextPane => self.cycle_focus(1),
+            KeyAction::PrevPane => self.cycle_focus(-1),
+            KeyAction::Send => {
+                let target = self.tabs.get(self.active).map(|t| t.focused);
+                if let Some(p) = target.and_then(|id| self.panes.get(&id)) {
+                    let m = Modifiers { ctrl: chord.ctrl, shift: chord.shift, alt: chord.alt, command: chord.ctrl, mac_cmd: false };
+                    if let Some(b) = view::pane_key_bytes(p, chord.key, m) {
+                        p.write(&b);
+                    }
+                }
             }
-            Some("next_pane") => self.cycle_focus(1),
-            Some("prev_pane") => self.cycle_focus(-1),
             _ => {}
+        }
+    }
+
+    /// "Edit shortcuts": create keys.json with the defaults if needed and open it in its default app (in dev
+    /// mode only logged to dev-open.log).
+    fn edit_keys(&mut self) {
+        let path = self.keys.path().to_path_buf();
+        if let Err(e) = self.keys.ensure_file() {
+            self.key_notices(vec![format!("can't create {}: {e}", path.display())]);
+            return;
+        }
+        if self.dev {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::proto::base_dir().join("dev-open.log")) {
+                let _ = writeln!(f, "keys {}", path.display());
+            }
+        } else {
+            docview::open_external(&path);
         }
     }
 
@@ -1193,7 +1255,7 @@ impl App {
                     }
                 }
             }
-            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" if self.dev => self.dev_cmd(parent, cmd, &args),
+            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "edit_keys" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" if self.dev => self.dev_cmd(parent, cmd, &args),
             _ => {}
         }
     }
@@ -1297,24 +1359,29 @@ impl App {
                 }
                 self.ctx.request_repaint();
             }
-            // chord <ctrl-tab|ctrl-shift-tab|ctrl-c>: a synthetic key press through egui, for shortcut tests.
+            // chord <keys>: a synthetic key press through egui, for shortcut tests. Keys as in keys.json, with + or -
+            // between them (ctrl-tab, ctrl-shift-t, ctrl+1, alt+left); ctrl-c is turned into egui's Copy event.
             "chord" => {
-                if args.first().map(String::as_str) == Some("ctrl-c") {
+                let Some(spec) = args.first().map(|s| s.to_ascii_lowercase().replace('-', "+")) else { return };
+                if spec == "ctrl+c" {
                     // What egui turns Ctrl+C into.
                     self.dev_input.push_back(vec![egui::Event::Copy]);
                     self.ctx.request_repaint();
                     return;
                 }
-                let modifiers = match args.first().map(|s| s.as_str()) {
-                    Some("ctrl-tab") => Modifiers::CTRL,
-                    Some("ctrl-shift-tab") => SHIFT_CTRL,
-                    _ => return,
+                let Some(c) = keys::parse_chord(&spec) else { return };
+                let modifiers = Modifiers { ctrl: c.ctrl, shift: c.shift, alt: c.alt, command: c.ctrl, mac_cmd: false };
+                // Like egui-winit on a US layout, Ctrl+Shift+1 reports the logical key "!" (physical 1).
+                let logical = match c.key {
+                    Key::Num1 if c.shift => Key::Exclamationmark,
+                    k => k,
                 };
-                let key = |pressed| egui::Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers };
-                self.dev_input.push_back(vec![key(true)]);
-                self.dev_input.push_back(vec![key(false)]);
+                let key = |pressed| egui::Event::Key { key: logical, physical_key: Some(c.key), pressed, repeat: false, modifiers };
+                self.dev_input.push_back(vec![egui::Event::ModifiersChanged(modifiers), key(true)]);
+                self.dev_input.push_back(vec![key(false), egui::Event::ModifiersChanged(Modifiers::NONE)]);
                 self.ctx.request_repaint();
             }
+            "edit_keys" => self.edit_keys(),
             // type TEXT / paste TEXT / press KEY: synthetic keyboard input through egui, to whichever widget has focus
             // (the terminal pane or the notes editor). KEY: enter, tab, shift-tab, esc, backspace, left, right, up, down, home, end.
             "type" | "paste" => {
@@ -1453,7 +1520,7 @@ impl App {
                     self.close_pane(id);
                 }
             }
-            if ui.small_button("+").on_hover_text("New tab (Ctrl+Shift+T)").clicked() {
+            if ui.small_button("+").on_hover_ui(|ui| key_hint(ui, &self.keys, "New tab", KeyAction::NewTab)).clicked() {
                 self.new_tab(false);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1467,7 +1534,10 @@ impl App {
                     rt = rt.color(state_color(AgentState::Waiting));
                 }
                 self.sections.button(ui);
-                let r = ui.selectable_label(self.show_overview, rt).on_hover_text("Toggle agents panel (Ctrl+Shift+O)\nRight-click or ⋯: choose what it shows");
+                let r = ui.selectable_label(self.show_overview, rt).on_hover_ui(|ui| {
+                    key_hint(ui, &self.keys, "Toggle agents panel", KeyAction::TogglePanel);
+                    ui.label("Right-click or ⋯: choose what it shows");
+                });
                 if r.clicked() {
                     self.show_overview = !self.show_overview;
                 }
@@ -1582,23 +1652,19 @@ impl App {
 
     fn help_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_help;
+        let mut edit = false;
         egui::Window::new("Keyboard shortcuts").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            egui::Grid::new("help").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+            // Scrolls when the window is too short for the whole list.
+            let max_h = (ctx.content_rect().height() - 190.0).max(160.0);
+            egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| egui::Grid::new("help").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                // The configurable shortcuts, as currently bound (rows rebuilt only when keys.json changes).
+                for (k, d) in &self.keys.help {
+                    ui.label(RichText::new(k).monospace().strong());
+                    ui.label(d);
+                    ui.end_row();
+                }
                 for (k, d) in [
-                    ("Ctrl+Shift+T", "New tab"),
-                    ("Ctrl+Shift+N", "New tab running Claude"),
-                    ("Ctrl+Shift+D / E", "Split side by side / stacked"),
-                    ("Ctrl+Shift+A", "Split running Claude"),
-                    ("Ctrl+Shift+W", "Close pane / feed"),
-                    ("Ctrl+Shift+O", "Toggle agents panel"),
                     ("⋯ / right-click the panel", "Show or hide its parts (counts, stats, agents, git, notes)"),
-                    ("Ctrl+Shift+F", "Toggle automatic subagent feeds"),
-                    ("Ctrl+Shift+J", "Jump to the agent that needs you"),
-                    ("Ctrl+Shift+Z", "Zoom the focused pane (toggle)"),
-                    ("Ctrl+Shift+Q  (twice)", "Quit and end ALL sessions"),
-                    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
-                    ("Ctrl+PgUp / PgDn", "Previous / next tab"),
-                    ("Alt+Arrows", "Move between panes"),
                     ("Ctrl+C / Ctrl+V", "Copy selection (else interrupt) / paste"),
                     ("Select / right-click", "Selecting copies; right-click pastes"),
                     ("Ctrl+click", "Open a link or file (hold Ctrl to see links)"),
@@ -1611,12 +1677,22 @@ impl App {
                     ui.label(d);
                     ui.end_row();
                 }
+            }));
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Edit shortcuts").on_hover_text("Opens keys.json (created with the defaults if needed). Saved changes apply within a few seconds.").clicked() {
+                    edit = true;
+                }
+                ui.label(RichText::new("keys.json in Scuttle's data folder").weak());
             });
             ui.separator();
             ui.label(RichText::new(format!("Auto-feeds are {}.", if self.auto_feed { "on" } else { "off" })).weak());
             ui.label(RichText::new("Closing this window keeps your sessions running; open scuttle again to reattach.").weak());
         });
         self.show_help = open;
+        if edit {
+            self.edit_keys();
+        }
     }
 
     fn state_chip(ui: &mut Ui, text: &str, color: Color32) {
@@ -2677,6 +2753,14 @@ impl eframe::App for App {
         self.help_window(&ctx);
         self.update_window(&ctx);
     }
+}
+
+/// A tooltip line naming an action and its current key ("New tab (Ctrl+T)"); built only while hovered.
+fn key_hint(ui: &mut Ui, keys: &Keys, what: &str, a: KeyAction) {
+    ui.label(match keys.label(a) {
+        Some(k) => format!("{what} ({k})"),
+        None => what.to_string(),
+    });
 }
 
 /// The strip segments of a tab, in layout order. `seg` returns None for panes left out of the strip
