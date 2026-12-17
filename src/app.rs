@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, CornerRadius, FontId, Key, Modifiers, Rect, RichText, Sense, Ui, pos2, vec2};
 use serde_json::Value;
 
-use crate::agents::{Agent, AgentState, Session, model_label};
+use crate::agents::{doc_key, Agent, AgentState, Session, model_label};
 use crate::events::{trunc, Action};
 use crate::gitview;
 use crate::sysstats;
@@ -36,12 +36,37 @@ struct Feed {
     done_at: Option<Instant>,
 }
 
+/// The documents a chat produced, opened from the 📄 chip on its pane or on its agents-panel card.
+/// Display strings (and the one existence check per file) are built when it opens, not per frame.
+struct DocPicker {
+    pane: PaneId,
+    /// The chip that opened it: the popup hangs below it, and clicking it again closes it.
+    chip: Rect,
+    /// Opened from the agents-panel card (else from the pane's chip).
+    on_card: bool,
+    rows: Vec<PickRow>,
+    /// Opened this frame: the click that opened it must not also close it.
+    fresh: bool,
+}
+
+struct PickRow {
+    path: std::path::PathBuf,
+    name: String,
+    /// "proj\docs · 3m ago · by Explore"
+    info: String,
+    full: String,
+    unseen: bool,
+    exists: bool,
+}
+
 struct Notice {
     /// Needs the user: removed automatically once its pane stops waiting.
     attention: bool,
     at: Instant,
     pane: PaneId,
     text: String,
+    /// "Claude wrote a document": one per pane, replaced by the next.
+    doc: bool,
 }
 
 pub struct App {
@@ -78,6 +103,9 @@ pub struct App {
     last_title: String,
     last_waiting: usize,
     pending_close: Vec<PaneId>,
+    doc_picker: Option<DocPicker>,
+    /// A docs chip clicked this frame (pane, chip rect, on the agents-panel card).
+    chip_click: Option<(PaneId, Rect, bool)>,
     /// Test automation (SCUTTLE_DEV=1): lets `scut ctl send|key|dump|tab|claude_tab|close` drive the UI.
     dev: bool,
     /// Dev-mode synthetic pointer events (`scut ctl mouse`), fed to egui one batch per frame.
@@ -175,6 +203,8 @@ impl App {
             last_title: String::new(),
             last_waiting: 0,
             pending_close: Vec::new(),
+            doc_picker: None,
+            chip_click: None,
             dev: std::env::var_os("SCUTTLE_DEV").is_some(),
             dev_input: VecDeque::new(),
             last_detect: Instant::now(),
@@ -244,6 +274,10 @@ impl App {
         let (events, _) = self.integ.poll();
         for (pane, p) in events {
             self.handle_event(pane, &p, true);
+        }
+        // Documents from before the window (re)started stay listed, but nothing is "new" about them now.
+        for s in self.sessions.values_mut() {
+            s.mark_docs_seen();
         }
         let done: Vec<PaneId> = self
             .feeds
@@ -472,6 +506,9 @@ impl App {
         self.details.remove(&id);
         self.feeds.remove(&id);
         self.docs.remove(&id);
+        if self.doc_picker.as_ref().is_some_and(|p| p.pane == id) {
+            self.doc_picker = None;
+        }
         let session_pane = self.sessions.remove(&id).map(|_| id);
         if let Some(p) = session_pane {
             let orphans: Vec<PaneId> = self.feeds.iter().filter(|(_, f)| f.parent == p).map(|(i, _)| *i).collect();
@@ -504,9 +541,12 @@ impl App {
 
     /// Show a markdown / HTML file beside `near` (or bring it forward if it is already open).
     fn open_doc(&mut self, near: PaneId, path: std::path::PathBuf) {
-        if let Some((id, detached)) = self.docs.iter().map(|(i, d)| (*i, d.lock().unwrap())).find(|(_, d)| d.path == path).map(|(i, d)| (i, d.detached)) {
+        self.doc_opened(&path);
+        if let Some((id, detached)) = self.find_doc(&path) {
             if detached {
-                self.ctx.send_viewport_cmd_to(doc_viewport(id), egui::ViewportCommand::Focus);
+                if !self.dev {
+                    self.ctx.send_viewport_cmd_to(doc_viewport(id), egui::ViewportCommand::Focus);
+                }
             } else if let Some(ti) = self.tab_of(id) {
                 self.active = ti;
             }
@@ -516,6 +556,157 @@ impl App {
         self.next_doc += 1;
         self.docs.insert(id, shared(Doc::open(path, false)));
         self.place_doc(id, near);
+    }
+
+    /// Show a document in its own window straight away (detaching it if it is already open in a pane).
+    fn pop_out_doc(&mut self, path: std::path::PathBuf) {
+        self.doc_opened(&path);
+        match self.find_doc(&path) {
+            Some((id, false)) => self.doc_action(id, DocAction::Detach),
+            Some((id, true)) => {
+                if !self.dev {
+                    self.ctx.send_viewport_cmd_to(doc_viewport(id), egui::ViewportCommand::Focus);
+                }
+            }
+            None => {
+                let id = DOC_BASE + self.next_doc;
+                self.next_doc += 1;
+                self.docs.insert(id, shared(Doc::open(path, true)));
+            }
+        }
+    }
+
+    /// The viewer showing `path`, if any: (id, detached).
+    fn find_doc(&self, path: &std::path::Path) -> Option<(PaneId, bool)> {
+        let key = doc_key(path);
+        self.docs.iter().find_map(|(i, d)| {
+            let d = d.lock().unwrap();
+            (doc_key(&d.path) == key).then_some((*i, d.detached))
+        })
+    }
+
+    /// The user looked at this file: it is no longer "new" in any chat's document list.
+    fn doc_opened(&mut self, path: &std::path::Path) {
+        for s in self.sessions.values_mut() {
+            s.mark_doc_seen(path);
+        }
+        self.drop_stale_doc_notices();
+    }
+
+    /// A "Claude wrote …" notice goes away once everything it pointed at has been opened.
+    fn drop_stale_doc_notices(&mut self) {
+        let sessions = &self.sessions;
+        self.notices.retain(|n| !n.doc || sessions.get(&n.pane).is_some_and(|s| s.docs_unseen() > 0));
+    }
+
+    /// Open or close the document picker of `pane`'s chat, hanging under `chip`.
+    fn toggle_picker(&mut self, pane: PaneId, chip: Rect, on_card: bool) {
+        if self.doc_picker.as_ref().is_some_and(|p| p.pane == pane) {
+            self.doc_picker = None;
+            return;
+        }
+        let Some(s) = self.sessions.get(&pane) else { return };
+        self.doc_picker = Some(DocPicker { pane, chip, on_card, rows: picker_rows(s), fresh: true });
+    }
+
+    fn doc_picker_ui(&mut self, ctx: &egui::Context) {
+        let Some(pk) = self.doc_picker.as_mut() else { return };
+        if !self.sessions.get(&pk.pane).is_some_and(|s| !s.docs.is_empty()) {
+            self.doc_picker = None;
+            return;
+        }
+        let accent = Color32::from_rgb(120, 165, 245);
+        let any_unseen = pk.rows.iter().any(|r| r.unseen);
+        let (mut pick, mut close, mut mark_all) = (None, false, false);
+        let area = egui::Area::new(egui::Id::new("docpicker"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pk.chip.right_bottom() + vec2(0.0, 4.0))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(400.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("📄 Documents from this chat").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕").clicked() {
+                                close = true;
+                            }
+                            if any_unseen && ui.small_button("mark all seen").clicked() {
+                                mark_all = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    // An Area offers last frame's size; ask for room for every row (up to a limit), else it stays clipped.
+                    let want = (pk.rows.len() as f32 * 44.0).min(380.0);
+                    egui::ScrollArea::vertical().max_height(380.0).min_scrolled_height(want).show(ui, |ui| {
+                        for (i, row) in pk.rows.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(270.0);
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if row.unseen {
+                                            ui.label(RichText::new("●").size(10.0).color(accent)).on_hover_text("new: not opened yet");
+                                        }
+                                        let col = if row.exists { Color32::from_gray(232) } else { Color32::from_gray(105) };
+                                        let name = RichText::new(&row.name).size(13.0).color(col);
+                                        let name = if row.exists { name.strong() } else { name.strikethrough() };
+                                        ui.add(egui::Label::new(name).truncate()).on_hover_ui(|ui| {
+                                            ui.label(&row.full);
+                                        });
+                                    });
+                                    ui.add(egui::Label::new(RichText::new(&row.info).size(11.0).color(Color32::from_gray(130))).truncate());
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if row.exists {
+                                        if ui.small_button("⧉").on_hover_text("Pop out into its own window").clicked() {
+                                            pick = Some((i, true));
+                                        }
+                                        if ui.small_button("open").on_hover_text("Open beside this pane").clicked() {
+                                            pick = Some((i, false));
+                                        }
+                                    } else {
+                                        ui.label(RichText::new("missing").italics().size(11.0).color(Color32::from_gray(105)));
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+            });
+        // Click anywhere else to dismiss (the chip itself toggles).
+        if !pk.fresh && ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.press_origin()) {
+                if !area.response.rect.contains(pos) && !pk.chip.contains(pos) {
+                    close = true;
+                }
+            }
+        }
+        pk.fresh = false;
+        let pane = pk.pane;
+        let picked = pick.map(|(i, pop)| (pk.rows[i].path.clone(), pop));
+        if mark_all {
+            for r in &mut pk.rows {
+                r.unseen = false;
+            }
+            if let Some(s) = self.sessions.get_mut(&pane) {
+                s.mark_docs_seen();
+            }
+            self.drop_stale_doc_notices();
+        }
+        if let Some((path, pop)) = picked {
+            self.doc_picker = None;
+            if pop {
+                self.pop_out_doc(path);
+            } else {
+                self.open_doc(pane, path);
+            }
+        } else if close {
+            self.doc_picker = None;
+        }
     }
 
     /// Put a doc into the layout to the right of `near` (or of the active tab's focused pane).
@@ -705,7 +896,7 @@ impl App {
                 } else {
                     self.quit_armed = Some(Instant::now());
                     let pane = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0);
-                    self.notices.push_back(Notice { attention: false, at: Instant::now(), pane, text: "Press Ctrl+Shift+Q again to close ALL sessions and quit. (Just closing the window keeps them running.)".into() });
+                    self.notices.push_back(Notice { attention: false, at: Instant::now(), pane, text: "Press Ctrl+Shift+Q again to close ALL sessions and quit. (Just closing the window keeps them running.)".into(), doc: false });
                 }
             }
             Some("overview") => self.show_overview = !self.show_overview,
@@ -776,9 +967,36 @@ impl App {
                         f.done_at = Some(Instant::now());
                     }
                 }
+                Action::DocWritten { path, new } => {
+                    if self.find_doc(&path).is_some() {
+                        // Already on screen (viewers reload on change): nothing new to point at.
+                        if let Some(s) = self.sessions.get_mut(&pane) {
+                            s.mark_doc_seen(&path);
+                        }
+                    } else if new {
+                        // One quiet notice per chat, updated as more documents arrive.
+                        let sess = self.sessions.get(&pane);
+                        let who = sess.and_then(|s| s.docs.first()).and_then(|d| d.by.clone()).unwrap_or_else(|| "Claude".into());
+                        let unseen = sess.map_or(1, |s| s.docs_unseen());
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let text = if unseen <= 1 {
+                            format!("{who} wrote {name}  ·  open it from 📄 on the pane")
+                        } else {
+                            format!("{unseen} new documents in this chat, latest {name}  ·  pick one from 📄 on the pane")
+                        };
+                        self.notices.retain(|n| !(n.doc && n.pane == pane));
+                        self.notices.push_back(Notice { attention: false, at: Instant::now(), pane, text: trunc(&text, 120), doc: true });
+                        while self.notices.len() > 20 {
+                            self.notices.pop_front();
+                        }
+                    }
+                    if let (Some(pk), Some(s)) = (self.doc_picker.as_mut().filter(|p| p.pane == pane), self.sessions.get(&pane)) {
+                        pk.rows = picker_rows(s);
+                    }
+                }
                 Action::Notify(t) | Action::Attention(t) => {
                     let attention = is_attention;
-                    self.notices.push_back(Notice { attention, at: Instant::now(), pane, text: trunc(&t, 120) });
+                    self.notices.push_back(Notice { attention, at: Instant::now(), pane, text: trunc(&t, 120), doc: false });
                     while self.notices.len() > 20 {
                         self.notices.pop_front();
                     }
@@ -836,7 +1054,7 @@ impl App {
                 }
             }
             "notify" => {
-                self.notices.push_back(Notice { attention: false, at: Instant::now(), pane: parent, text: trunc(&args.join(" "), 160) });
+                self.notices.push_back(Notice { attention: false, at: Instant::now(), pane: parent, text: trunc(&args.join(" "), 160), doc: false });
             }
             "title" => {
                 if let Some(p) = self.panes.get_mut(&parent) {
@@ -855,7 +1073,7 @@ impl App {
                     if docview::is_doc(&path) && path.is_file() {
                         self.open_doc(parent, path);
                     } else {
-                        self.notices.push_back(Notice { attention: false, at: Instant::now(), pane: parent, text: trunc(&format!("can't open {a}: not an existing .md or .html file"), 160) });
+                        self.notices.push_back(Notice { attention: false, at: Instant::now(), pane: parent, text: trunc(&format!("can't open {a}: not an existing .md or .html file"), 160), doc: false });
                     }
                 }
             }
@@ -1211,6 +1429,7 @@ impl App {
                     ("Ctrl+C / Ctrl+V", "Copy selection (else interrupt) / paste"),
                     ("Select / right-click", "Selecting copies; right-click pastes"),
                     ("scut open FILE", "View a .md / .html file (or drop it on the window)"),
+                    ("📄 on a Claude pane", "Pick a .md / .html file Claude wrote in that chat"),
                     ("Ctrl + / −", "Zoom"),
                 ] {
                     ui.label(RichText::new(k).monospace().strong());
@@ -1397,6 +1616,8 @@ impl App {
         let git_on = self.git.state.root.is_some();
         let avail = ui.available_height();
         let top_h = if git_on { (avail * 0.52).max(200.0).min(avail) } else { avail };
+        let mut chip_click = None;
+        let mut card_chip = None;
         egui::ScrollArea::vertical().id_salt("agents").max_height(top_h).auto_shrink([false, false]).show(ui, |ui| {
             let mut any = false;
             for tab in &self.tabs {
@@ -1468,6 +1689,16 @@ impl App {
                     if rc.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
+                    // The chat's documents, on the session card (drawn last so it takes its own clicks).
+                    if let Some(s) = self.sessions.get(&id).filter(|s| !s.docs.is_empty()) {
+                        let c = doc_chip(ui, resp.rect.right_bottom() - vec2(9.0, 8.0), egui::Align2::RIGHT_BOTTOM, s.docs.len(), s.docs_unseen(), true, id);
+                        if c.clicked() {
+                            chip_click = Some((id, c.rect, true));
+                        }
+                        if self.doc_picker.as_ref().is_some_and(|p| p.pane == id && p.on_card) {
+                            card_chip = Some(c.rect);
+                        }
+                    }
                     ui.add_space(10.0);
                 }
             }
@@ -1488,6 +1719,12 @@ impl App {
         }
         if let Some(id) = jump {
             self.focus_pane(id);
+        }
+        if chip_click.is_some() {
+            self.chip_click = chip_click;
+        }
+        if let (Some(r), Some(pk)) = (card_chip, self.doc_picker.as_mut()) {
+            pk.chip = r; // follow the card when the panel scrolls
         }
     }
 
@@ -1944,7 +2181,16 @@ impl eframe::App for App {
                 let cols = ((r.width() - 8.0) / cw).floor() as usize;
                 let rows = ((r.height() - 4.0) / ch).floor() as usize;
                 pane.resize(cols, rows);
-                view::paint(ui, pane, r, focused, multi, waiting_panes.contains(&id));
+                let corner = view::paint(ui, pane, r, focused, multi, waiting_panes.contains(&id));
+                if let Some(s) = self.sessions.get(&id).filter(|s| !s.docs.is_empty()) {
+                    let c = doc_chip(ui, pos2(corner - 6.0, r.top() + 4.0), egui::Align2::RIGHT_TOP, s.docs.len(), s.docs_unseen(), false, id);
+                    if c.clicked() {
+                        self.chip_click = Some((id, c.rect, false));
+                    }
+                    if let Some(pk) = self.doc_picker.as_mut().filter(|p| p.pane == id && !p.on_card) {
+                        pk.chip = c.rect; // follow the pane when the layout changes
+                    }
+                }
                 view::handle_mouse(ui, pane, r, &resp);
                 if focused {
                     ui.memory_mut(|m| m.request_focus(egui::Id::new(("pane", id))));
@@ -1966,7 +2212,11 @@ impl eframe::App for App {
         for id in std::mem::take(&mut self.pending_close) {
             self.close_pane(id);
         }
+        if let Some((pane, chip, on_card)) = self.chip_click.take() {
+            self.toggle_picker(pane, chip, on_card);
+        }
         let ctx = ui.ctx().clone();
+        self.doc_picker_ui(&ctx);
         self.doc_windows(&ctx);
         self.help_window(&ctx);
         self.update_window(&ctx);
@@ -1975,6 +2225,98 @@ impl eframe::App for App {
 
 /// Native Windows fonts when available: Segoe UI for the UI, Consolas for terminal text,
 /// Segoe UI Symbol as a glyph fallback (egui's bundled fonts lack many symbols).
+/// The "📄 N" chip that opens a chat's document picker; highlighted while some of them were never opened.
+fn doc_chip(ui: &Ui, at: egui::Pos2, align: egui::Align2, n: usize, unseen: usize, long: bool, pane: PaneId) -> egui::Response {
+    let accent = Color32::from_rgb(120, 165, 245);
+    let text = match (long, unseen) {
+        (false, 0) => format!("📄 {n}"),
+        (false, u) => format!("📄 {n} · {u} new"),
+        (true, 0) => format!("📄 {n} doc{}", if n == 1 { "" } else { "s" }),
+        (true, u) => format!("📄 {n} doc{} · {u} new", if n == 1 { "" } else { "s" }),
+    };
+    let fg = if unseen > 0 { Color32::WHITE } else { Color32::from_gray(200) };
+    let g = ui.painter().layout_no_wrap(text, FontId::proportional(11.0), fg);
+    let rect = align.anchor_size(at, g.size() + vec2(12.0, 4.0));
+    let resp = ui.interact(rect, egui::Id::new(("docchip", pane, long)), Sense::click());
+    let fill = match (unseen > 0, resp.hovered()) {
+        (true, false) => accent.gamma_multiply(0.75),
+        (true, true) => accent,
+        (false, false) => Color32::from_rgba_unmultiplied(50, 52, 60, 200),
+        (false, true) => Color32::from_rgba_unmultiplied(75, 80, 95, 230),
+    };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    ui.painter().galley(rect.min + vec2(6.0, 2.0), g, fg);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_ui(|ui| {
+        ui.label(format!("{n} document{} Claude wrote or edited in this chat{}. Click to pick one to open.", if n == 1 { "" } else { "s" }, if unseen > 0 { format!(" ({unseen} not opened yet)") } else { String::new() }));
+    })
+}
+
+/// Picker rows for a chat's documents. One `metadata` call per file: whether it still exists and how old it is.
+fn picker_rows(sess: &Session) -> Vec<PickRow> {
+    sess.docs
+        .iter()
+        .map(|d| {
+            let meta = std::fs::metadata(&d.path).ok().filter(|m| m.is_file());
+            let mut info = short_folder(&d.path, &sess.cwd);
+            match &meta {
+                Some(m) => {
+                    if let Some(age) = m.modified().ok().and_then(|t| t.elapsed().ok()) {
+                        info.push_str(&format!("  ·  {}", fmt_ago(age)));
+                    }
+                }
+                None => info.push_str("  ·  no longer there"),
+            }
+            if let Some(b) = &d.by {
+                info.push_str(&format!("  ·  by {b}"));
+            }
+            PickRow {
+                name: d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.path.display().to_string()),
+                full: d.path.display().to_string(),
+                path: d.path.clone(),
+                info,
+                unseen: d.unseen,
+                exists: meta.is_some(),
+            }
+        })
+        .collect()
+}
+
+fn fmt_ago(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86_399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86_400),
+    }
+}
+
+/// The folder of `path`, short: relative to the chat's project folder when inside it ("proj\docs"),
+/// else its last two parts ("…\Desktop\notes").
+fn short_folder(path: &std::path::Path, cwd: &str) -> String {
+    let Some(dir) = path.parent() else { return String::new() };
+    let d = dir.to_string_lossy().replace('/', "\\");
+    let c = cwd.replace('/', "\\");
+    let c = c.trim_end_matches('\\');
+    let base = |p: &str| p.rsplit('\\').next().unwrap_or("").to_string();
+    if !c.is_empty() {
+        if let Some(head) = d.get(..c.len()).filter(|h| h.eq_ignore_ascii_case(c)) {
+            let rest = &d[head.len()..];
+            if rest.is_empty() {
+                return base(c);
+            }
+            if let Some(rest) = rest.strip_prefix('\\') {
+                return format!("{}\\{rest}", base(c));
+            }
+        }
+    }
+    let parts: Vec<&str> = d.trim_end_matches('\\').split('\\').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 { d.clone() } else { format!("…\\{}", parts[parts.len() - 2..].join("\\")) }
+}
+
 fn shared(d: Doc) -> Arc<Mutex<Doc>> {
     Arc::new(Mutex::new(d))
 }
@@ -2012,4 +2354,27 @@ fn setup_fonts(ctx: &egui::Context) {
         monof.push("segoesym".into());
     }
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_are_shown_short() {
+        let p = std::path::Path::new;
+        assert_eq!(short_folder(p("C:\\work\\proj\\docs\\plan.md"), "C:\\work\\proj"), "proj\\docs");
+        assert_eq!(short_folder(p("C:\\work\\proj\\plan.md"), "c:\\WORK\\proj\\"), "proj");
+        assert_eq!(short_folder(p("C:\\work\\projector\\x.md"), "C:\\work\\proj"), "…\\work\\projector");
+        assert_eq!(short_folder(p("C:\\Users\\me\\Desktop\\notes\\a.md"), ""), "…\\Desktop\\notes");
+        assert_eq!(short_folder(p("C:\\a\\b.md"), ""), "C:\\a");
+    }
+
+    #[test]
+    fn ages_are_rounded_for_humans() {
+        assert_eq!(fmt_ago(Duration::from_secs(5)), "just now");
+        assert_eq!(fmt_ago(Duration::from_secs(185)), "3m ago");
+        assert_eq!(fmt_ago(Duration::from_secs(7300)), "2h ago");
+        assert_eq!(fmt_ago(Duration::from_secs(200_000)), "2d ago");
+    }
 }

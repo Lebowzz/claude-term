@@ -73,6 +73,11 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
   beside your shell; `.html` files get a readable text preview plus a one-click "open in browser". The ⧉ button
   pops a document out into its own window (⇲ Dock puts it back). Documents reload when the file changes, and
   relative links to other `.md` / `.html` files open in place.
+- **Documents from the chat:** when Claude (or a subagent) writes or edits a `.md` / `.html` file, a `📄 N` chip
+  appears on that Claude pane and on its card in the agents panel, highlighted while some were never opened.
+  Click it to pick one: `open` shows it beside the pane, `⧉` pops it out into its own window. Up to 20 files per
+  chat, most recent first; nothing opens on its own. Only files written with Claude's Write / Edit tools are seen
+  (not ones a shell command creates).
 - **Claude integration (automatic):** every pane gets a `claude` function that launches Claude Code with
   hooks and a short system prompt describing the terminal. Nothing is written to your Claude settings.
   - Agents panel: an animated pixel critter per session and per subagent (state: working / needs you / idle / done),
