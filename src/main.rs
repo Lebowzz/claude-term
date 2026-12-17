@@ -11,6 +11,7 @@ mod gitview;
 mod html2md;
 mod glyphs;
 mod integration;
+mod keys;
 mod layout;
 mod links;
 mod mascot;
