@@ -4,6 +4,7 @@ version = "0.2.1"
 edition = "2024"
 description = "A fast, tiny Windows terminal for Claude Code: tabs, splits, persistent sessions and a live agents overview"
 repository = "https://github.com/Lebowzz/scuttle"
+license-file = "LICENSE"
 
 [dependencies]
 alacritty_terminal = "0.26.0"

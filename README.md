@@ -155,4 +155,17 @@ and `installer/` is the installer, a standalone crate that embeds the two exes.
 
 ## License
 
-No license has been chosen yet, so the code is source-available to read but not yet open for reuse.
+Scuttle is licensed under the MIT license with the Commons Clause condition. See [LICENSE](LICENSE) for the full
+terms. In plain English:
+
+- You may use, modify and share Scuttle for free, including at work.
+- You may not sell Scuttle, or a product or service whose value comes mainly from it. Paid hosting or paid support
+  of Scuttle count as selling.
+
+Because of that restriction, Scuttle is source-available, not "open source" as the OSI defines it. If you need
+different terms, contact the author on GitHub: [github.com/Lebowzz](https://github.com/Lebowzz).
+
+Contributions are accepted under the same [LICENSE](LICENSE).
+
+The released executables include third-party Rust crates and fonts under their own licenses; see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
