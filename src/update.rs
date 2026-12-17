@@ -71,11 +71,13 @@ pub struct Updater {
     last_local: Option<Instant>,
     started: Instant,
     pub enabled: bool,
+    /// Test instance: never asks GitHub (see `tick`).
+    dev: bool,
 }
 
 impl Updater {
     pub fn new(enabled: bool) -> Self {
-        Self { status: Arc::new(Mutex::new(Status::UpToDate)), busy: Arc::new(Mutex::new(false)), last_check: None, last_local: None, started: Instant::now(), enabled }
+        Self { status: Arc::new(Mutex::new(Status::UpToDate)), busy: Arc::new(Mutex::new(false)), last_check: None, last_local: None, started: Instant::now(), enabled, dev: std::env::var_os("SCUTTLE_DEV").is_some() }
     }
 
     pub fn status(&self) -> Status {
@@ -97,7 +99,10 @@ impl Updater {
                 return;
             }
         }
-        if self.last_check.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
+        // Test instances (SCUTTLE_DEV) never ask GitHub: dozens of short-lived test windows would use up the
+        // unauthenticated API allowance (60 requests an hour per network) that real windows rely on. The
+        // `update-test` marker above still exercises the update flow locally.
+        if self.dev || self.last_check.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
             return;
         }
         self.last_check = Some(Instant::now());
