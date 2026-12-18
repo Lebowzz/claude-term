@@ -295,7 +295,9 @@ impl App {
                 self.panes.insert(id, Pane::new(id, h, client.clone(), claude, label));
             }
         }
-        match self.restore_from.take().filter(|_| client.welcome.panes.is_empty()) {
+        // A fresh daemon (first start after a reboot or crash) rebuilds the last layout kept on disk.
+        let saved = self.restore_from.take().or_else(|| if client.welcome.workspace.is_none() { read_layout() } else { None });
+        match saved.filter(|_| client.welcome.panes.is_empty()) {
             Some(saved) => {
                 let ws = self.respawn_from(&saved);
                 self.restore_layout(&ws);
@@ -477,7 +479,8 @@ impl App {
         })
     }
 
-    /// Tell the daemon about the current layout (only when it changed), so a later window can restore it.
+    /// Tell the daemon about the current layout (only when it changed), so a later window can restore it, and
+    /// keep a copy on disk so the first window after a reboot can rebuild it in a fresh daemon.
     fn save_workspace(&mut self) {
         if self.tabs.is_empty() {
             return;
@@ -487,6 +490,10 @@ impl App {
         let s = v.to_string();
         if s != self.last_ws {
             client.save_workspace(&v);
+            let tmp = layout_path().with_extension("tmp");
+            if std::fs::write(&tmp, &s).is_ok() {
+                let _ = std::fs::rename(&tmp, layout_path());
+            }
             self.last_ws = s;
         }
     }
@@ -1041,6 +1048,7 @@ impl App {
                     if let Some(c) = &self.client {
                         c.shutdown_daemon();
                     }
+                    forget_layout();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
                     self.quit_armed = Some(Instant::now());
@@ -2591,6 +2599,7 @@ impl eframe::App for App {
             self.close_pane(id);
         }
         if self.tabs.is_empty() && self.client.is_some() && !lost {
+            forget_layout(); // the last tab was closed on purpose: start fresh next time
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
@@ -2955,6 +2964,19 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// The last layout, rewritten whenever it changes (a few hundred bytes; nothing is written while idle).
+fn layout_path() -> std::path::PathBuf {
+    crate::proto::base_dir().join("layout.json")
+}
+
+fn read_layout() -> Option<Value> {
+    std::fs::read_to_string(layout_path()).ok().and_then(|t| serde_json::from_str(&t).ok())
+}
+
+fn forget_layout() {
+    let _ = std::fs::remove_file(layout_path());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3040,3 +3062,4 @@ mod tests {
         assert_eq!(fmt_ago(Duration::from_secs(200_000)), "2d ago");
     }
 }
+
